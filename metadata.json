@@ -1,0 +1,6 @@
+{
+  "name": "Sanad Clinical — Universal Clinical Documentation Dashboard",
+  "description": "Specialty-agnostic bilingual Arabic/English clinical documentation, OpenFDA/PubMed/ICD-10 validation, safety audit gate, and signed patient instruction pack workbench.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

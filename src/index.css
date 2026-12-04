@@ -1,0 +1,99 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "IBM Plex Sans Arabic", "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-latin: "Plus Jakarta Sans", "IBM Plex Sans Arabic", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-clinical-primary: #1677C8;
+  --color-clinical-secondary: #56B4E9;
+  --color-clinical-bg: #EFF7FC;
+  --color-clinical-surface: #FFFFFF;
+  --color-clinical-ink: #183247;
+  --color-clinical-success: #239B75;
+  --color-clinical-warning: #E5A23B;
+  --color-clinical-critical: #D9534F;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    color: #183247;
+    background-color: #EFF7FC;
+    scroll-behavior: smooth;
+  }
+
+  html[dir="ltr"] {
+    font-family: "Plus Jakarta Sans", "IBM Plex Sans Arabic", system-ui, sans-serif;
+  }
+
+  html[dir="rtl"] {
+    font-family: "IBM Plex Sans Arabic", "Plus Jakarta Sans", system-ui, sans-serif;
+    line-height: 1.65;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.clinical-canvas {
+  background:
+    radial-gradient(1200px 520px at 88% -8%, rgba(86, 180, 233, 0.16), transparent 60%),
+    radial-gradient(900px 440px at 10% 10%, rgba(22, 119, 200, 0.08), transparent 55%),
+    #EFF7FC;
+}
+
+.clinical-surface {
+  background: rgba(255, 255, 255, 0.92);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(22, 119, 200, 0.14);
+  box-shadow: 0 8px 28px -12px rgba(24, 50, 71, 0.08);
+}
+
+.clinical-surface-subtle {
+  background: rgba(255, 255, 255, 0.68);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(22, 119, 200, 0.12);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@media print {
+  @page {
+    size: A4;
+    margin: 14mm;
+  }
+
+  body {
+    background: #FFFFFF !important;
+    color: #183247 !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-only {
+    display: block !important;
+  }
+
+  .print-break-inside-avoid {
+    break-inside: avoid;
+  }
+
+  .clinical-surface,
+  .clinical-surface-subtle {
+    background: #FFFFFF !important;
+    backdrop-filter: none !important;
+    box-shadow: none !important;
+    border-color: #CBD5E1 !important;
+  }
+}
