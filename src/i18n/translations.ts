@@ -42,9 +42,9 @@ export const UI_COPY = {
     encounterDate: 'تاريخ الزيارة',
     clinicianName: 'اسم الطبيب المسؤول',
     chiefComplaint: 'الشكوى الرئيسية',
-    rawNotes: 'ملاحظة SOAP السريرية (مساحة إدخال واحدة — عربي / إنجليزي)',
+    rawNotes: 'ملاحظة SOAP السريرية (مساحة إدخال واحدة — عامية مصرية / عربي / إنجليزي)',
     rawNotesPlaceholder:
-      'اكتب أو الصق ملاحظة SOAP كاملة في هذه المساحة الواحدة (مثال: S: الشكوى والأعراض... O: العلامات الحيوية والفحص... A: التشخيص... P: الخطة والأدوية...) وسيتم استخراج النتائج تلقائياً.',
+      'اكتب أو الصق الملاحظة بالعامية المصرية أو العربية أو الإنجليزي (مثال: المريض جاي يشتكي من نهجان ودوخة بقاله يومين، بياخد كونكور ٥ الصبح، وعنده حساسية من البنسلين...) وسيتم الفهم واستخراج النتائج تلقائياً.',
     soapModeLabel: 'إدخال SOAP في مساحة واحدة',
     rawModeLabel: 'ملاحظات حرة',
     autoExtractLabel: 'استخراج النتائج تلقائياً عند الكتابة أو اللصق',
@@ -141,7 +141,7 @@ export const UI_COPY = {
       'تم إبطال التوقيع السابق تلقائياً بسبب تعديل جوهري في البيانات السريرية. يلزم إعادة التدقيق والتوقيع.',
     emptyWorkspaceHint:
       'ابدأ بإدخال ملاحظات المريض في التبويب الأول ثم اضغط «تحليل وتنظيم المعلومات السريرية».',
-    scribeTitle: 'المُوثِّق الطبي الصوتي (Groq Whisper Large v3)',
+    scribeTitle: 'المُوثِّق الطبي الصوتي (يدعم العامية المصرية والإنجليزي)',
     scribeAmbientMode: 'حوار سريري (طبيب ومريض)',
     scribeDictationMode: 'إملاء طبيب مباشر',
     scribeRecordBtn: 'تسجيل بالمايكروفون',
@@ -150,16 +150,16 @@ export const UI_COPY = {
     scribeStopBtn: 'إيقاف وتفريغ وتنظيم',
     scribeDiscardBtn: 'إلغاء التسجيل',
     scribeUploadBtn: 'رفع ملف صوتي',
-    scribeTranscribingBadge: 'جاري تفريغ الصوت عبر Groq Whisper Large v3...',
+    scribeTranscribingBadge: 'جاري تفريغ الصوت وفهم اللهجة المصرية...',
     scribeStructuringBadge: 'جاري تحويل التفريغ إلى SOAP والأدوية وعلامات الخطر...',
     scribeTranscriptLabel: 'التفريغ النصي الخام (قابل للتعديل)',
     scribeRestructureBtn: 'إعادة تنظيم التفريغ إلى SOAP',
     scribeCriteriaToggle: 'معايير الهيكلة (SOAP قياسي + الأدوية + علامات الخطر)',
     scribeCriteriaHint:
-      'يُطبَّق تلقائياً قالب SOAP القياسي مع استخراج الأدوية لـ OpenFDA وعلامات الخطر. أضف أي تعليمات إضافية هنا إن رغبت:',
+      'يُطبَّق تلقائياً قالب SOAP القياسي مع فهم العامية المصرية واستخراج الأدوية لـ OpenFDA وعلامات الخطر. أضف أي تعليمات إضافية هنا إن رغبت:',
     scribeRedFlagsTitle: 'علامات الخطر المستخرجة من الحديث',
     scribeSecretMissingNote:
-      'مفتاح GROQ_API_KEY غير مضاف بعد في Settings > Secrets. أضفه لتفعيل التفريغ عبر Groq Whisper Large v3.',
+      'لم يتم إعداد محرك تفريغ صوتي بعد. تأكد من تفعيل GEMINI_API_KEY أو GROQ_API_KEY في الإعدادات.',
   },
   en: {
     brandName: 'Mazareita Medical Center',
@@ -202,9 +202,9 @@ export const UI_COPY = {
     encounterDate: 'Encounter Date',
     clinicianName: 'Attending / Documenting Clinician',
     chiefComplaint: 'Chief Complaint',
-    rawNotes: 'SOAP Note Input (Single Area — Arabic / English)',
+    rawNotes: 'SOAP Note Input (Egyptian Arabic / English)',
     rawNotesPlaceholder:
-      'Type or paste your entire SOAP note in this single area (e.g. Subjective, Objective, Assessment, Plan — or free clinical prose). Findings will be extracted automatically.',
+      'Type or paste clinical notes in Egyptian Arabic dialect, English, or mixed (e.g. "المريض عنده نهجان ودوخة بقاله يومين وبياخد كونكور ٥ الصبح..."). Findings will be extracted automatically.',
     soapModeLabel: 'Single-Area SOAP Note',
     rawModeLabel: 'Free-Text Raw Note',
     autoExtractLabel: 'Auto-extract findings on input/paste',
@@ -301,7 +301,7 @@ export const UI_COPY = {
       'Previous approval was automatically invalidated after material clinical edits. Re-audit and re-signing are required.',
     emptyWorkspaceHint:
       'Start by entering clinical notes in Tab 1 and clicking "Analyze & Structure Clinical Information".',
-    scribeTitle: 'Medical Scribe (Groq Whisper Large v3)',
+    scribeTitle: 'Medical Scribe',
     scribeAmbientMode: 'Ambient Dialogue',
     scribeDictationMode: 'Clinician Dictation',
     scribeRecordBtn: 'Record Encounter',
@@ -310,16 +310,16 @@ export const UI_COPY = {
     scribeStopBtn: 'Stop & Structure',
     scribeDiscardBtn: 'Discard',
     scribeUploadBtn: 'Upload Audio',
-    scribeTranscribingBadge: 'Transcribing speech via Groq Whisper Large v3...',
+    scribeTranscribingBadge: 'Transcribing Egyptian Arabic / English clinical speech...',
     scribeStructuringBadge: 'Transforming transcript into Standard SOAP, Medications & Red Flags...',
     scribeTranscriptLabel: 'Raw Encounter Transcript (Editable)',
     scribeRestructureBtn: 'Re-Structure Transcript',
     scribeCriteriaToggle: 'Structuring Criteria (Standard SOAP + Meds + Red Flags)',
     scribeCriteriaHint:
-      'Applies Standard SOAP (S/O/A/P), Medication extraction for OpenFDA, and Red Flags by default. Add extra criteria rules below if needed:',
+      'Applies Standard SOAP (S/O/A/P), Egyptian dialect normalization, OpenFDA Brand-to-INN matching, and Red Flags by default. Add extra criteria rules below if needed:',
     scribeRedFlagsTitle: 'Extracted Red Flags',
     scribeSecretMissingNote:
-      'GROQ_API_KEY is not configured in Settings > Secrets yet. Add your Groq key to enable Whisper Large v3 transcription.',
+      'No transcription provider is configured yet. Configure GEMINI_API_KEY or GROQ_API_KEY in Settings > Secrets.',
   },
 } as const;
 

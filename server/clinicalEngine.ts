@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
 import type {
+  AiProviderPreference,
+  ArabicPackDialect,
   AuditCheckResult,
   AuditStatus,
   ClinicalFieldItem,
@@ -14,6 +16,16 @@ import type {
   StructuredClinicalRecord,
 } from '../src/types/clinical.ts';
 import { generateStructuredJson, Type } from './aiProvider.ts';
+import {
+  validateAndSanitizeAnalysisOutput,
+  validateAuditOutput,
+  validatePatientPackOutput,
+} from './clinicalValidation.ts';
+import {
+  EGYPTIAN_CLINICAL_GLOSSARY_PROMPT,
+  normalizeArabicDigitsToLatin,
+  resolveArabicDrugAlias,
+} from './egyptianDialect.ts';
 import {
   lookupOpenFdaDrug,
   searchIcd10Registry,
@@ -283,7 +295,7 @@ const ANALYSIS_SCHEMA = {
 export async function analyzeClinicalEncounter(params: {
   intake: ClinicalIntakeData;
   privacy: PrivacyPolicyState;
-  preferredProvider?: 'gemini' | 'openai';
+  preferredProvider?: AiProviderPreference;
   clinicianOverrideSpecialty?: string;
 }): Promise<{
   structured: StructuredClinicalRecord;
@@ -292,15 +304,18 @@ export async function analyzeClinicalEncounter(params: {
   const { intake, privacy, preferredProvider, clinicianOverrideSpecialty } = params;
   const clinicalContext = buildRedactedContext(intake, privacy.minimizePiiToExternalAi);
 
-  const systemInstruction = `You are a clinical informatics and medical documentation specialist.
+  const systemInstruction = `You are a clinical informatics and medical documentation specialist fluent in Egyptian Arabic dialect (العامية المصرية), Modern Standard Arabic, English, and Franco-Arabic medical code-switching.
+
+${EGYPTIAN_CLINICAL_GLOSSARY_PROMPT}
+
 CRITICAL SAFETY RULES (ZERO FABRICATION):
 1. NEVER invent vital signs, physical exam findings, lab results, diagnoses, allergies, or history not explicitly present in the encounter text.
 2. For any absent domain, set value to "Not documented / غير موثق" and provenance to "missing" (or if Physical Exam / Vitals are marked optional or not performed for a non-acute encounter, note "Not performed (optional) / لم يُجرَ (اختياري)" without treating them as critical failures).
 3. Use provenance strictly from: "documented" (explicitly stated in input), "inferred" (clinically implied, must be verified), "missing" (absent), "needs_verification" (ambiguous or incomplete).
 4. Dynamically infer the most relevant medical specialty (and any secondary specialties) strictly from the encounter symptoms, findings, and treatment context. If ambiguous or multi-system, set isAmbiguous=true and explain clearly.
 5. Generate coreFields covering relevant universal clinical domains (chief_complaint, hpi, pmh, surgical_history, family_history, social_history, medications, allergies, ros, vital_signs, physical_exam, investigations, assessment, differential_diagnoses, management_plan, medication_orders, follow_up) and specialtyFields ONLY for fields clinically relevant to this encounter. Never include irrelevant specialty fields. Physical examination and vital signs are OPTIONAL when not performed; do NOT add them to missingCriticalFields unless urgent acute instability explicitly requires them.
-6. For medications: preserve exact originalEntry, separate enteredDoseOrRegimen, identify brandName (if a commercial brand was entered) and innGenericName (International Nonproprietary Name). If a brand name could map to multiple combinations or strengths (especially regional/Egyptian vs international brands), set isAmbiguousBrand=true. NEVER substitute or change the clinician's entered drug.
-7. For diagnosisConcepts: output clean English medical diagnosis search terms (NOT fabricated ICD-10 codes—external NLM lookup will resolve codes), mark diagnosisStatus as "confirmed" or "suspected", and flag insufficientDocumentation=true if supporting objective criteria are missing.
+6. For medications: preserve exact originalEntry (even if written in Egyptian Arabic like "كونكور ٥ ملجم الصبح" or "بنادول قرصين عند اللزوم"), separate enteredDoseOrRegimen, and normalize brandName in Latin/English (e.g., "Concor", "Panadol", "Augmentin") and innGenericName in International Nonproprietary Name Latin/English (e.g., "Bisoprolol", "Paracetamol / Acetaminophen", "Amoxicillin / Clavulanic acid") so OpenFDA lookup resolves accurately. If a brand name could map to multiple combinations or strengths (especially regional/Egyptian vs international brands), set isAmbiguousBrand=true. NEVER substitute or change the clinician's entered drug.
+7. For diagnosisConcepts: ALWAYS output clean English medical diagnosis search terms (NOT fabricated ICD-10 codes and NOT raw Arabic—external NLM lookup requires English terms), even when the clinical note was written in Egyptian Arabic dialect. Mark diagnosisStatus as "confirmed" or "suspected", and flag insufficientDocumentation=true if supporting objective criteria are missing.
 8. Generate a focused English PubMed query (pubmedSearchQuery) targeting systematic reviews, guidelines, or core clinical management relevant to the encounter's primary clinical question. If the encounter lacks enough clinical detail for a literature query, return an empty string.`;
 
   const aiResp = await generateStructuredJson<RawAiAnalysisPayload>({
@@ -308,6 +323,7 @@ CRITICAL SAFETY RULES (ZERO FABRICATION):
     prompt: `Analyze and structure the following encounter:\n\n${clinicalContext}`,
     responseSchema: ANALYSIS_SCHEMA,
     preferredProvider,
+    validateOutput: (data) => validateAndSanitizeAnalysisOutput(data, intake),
   });
 
   const raw = aiResp.data;
@@ -337,9 +353,15 @@ CRITICAL SAFETY RULES (ZERO FABRICATION):
   // Parallel OpenFDA lookups for extracted medications
   const medications: MedicationIntelligenceItem[] = await Promise.all(
     (raw.medications || []).map(async (med, idx) => {
+      const alias =
+        resolveArabicDrugAlias(med.brandName || med.originalEntry) ||
+        resolveArabicDrugAlias(med.innGenericName);
+      const normalizedBrand = med.brandName || alias?.brandLatin || '';
+      const normalizedInn = med.innGenericName || alias?.inn || '';
+
       const lookup = await lookupOpenFdaDrug({
-        brandOrTerm: med.brandName || med.originalEntry,
-        innCandidate: med.innGenericName,
+        brandOrTerm: normalizedBrand || normalizeArabicDigitsToLatin(med.originalEntry),
+        innCandidate: normalizedInn,
       });
 
       const primaryCandidate = lookup.candidates[0];
@@ -362,9 +384,9 @@ CRITICAL SAFETY RULES (ZERO FABRICATION):
         id: `med_${idx}_${crypto.randomUUID().slice(0, 6)}`,
         originalEntry: med.originalEntry,
         enteredDoseOrRegimen: med.enteredDoseOrRegimen || '',
-        brandName: med.brandName || primaryCandidate?.brandName || '',
-        innGenericName: med.innGenericName || primaryCandidate?.genericName || '',
-        activeIngredients: primaryCandidate?.activeIngredients || (med.innGenericName ? [med.innGenericName] : []),
+        brandName: normalizedBrand || primaryCandidate?.brandName || '',
+        innGenericName: normalizedInn || primaryCandidate?.genericName || '',
+        activeIngredients: primaryCandidate?.activeIngredients || (normalizedInn ? [normalizedInn] : []),
         strength: primaryCandidate?.strength || '',
         dosageForm: primaryCandidate?.dosageForm || '',
         route: primaryCandidate?.route || '',
@@ -501,31 +523,38 @@ CRITICAL SAFETY RULES (ZERO FABRICATION):
 
 export async function runFourPillarAudit(params: {
   encounter: EncounterState;
-  preferredProvider?: 'gemini' | 'openai';
+  preferredProvider?: AiProviderPreference;
 }): Promise<AuditCheckResult[]> {
   const { encounter, preferredProvider } = params;
   const { intake, structured, pubmed, identityLock } = encounter;
 
   // Deterministic Audit 1: Identity Integrity
   const idFindings: string[] = [];
+  const idFindingsAr: string[] = [];
   const idEvidence: string[] = [];
+  const idEvidenceAr: string[] = [];
   let idStatus: AuditCheckResult['status'] = 'PASS';
 
   if (!intake.patientName.trim()) {
     idStatus = 'FAIL';
     idFindings.push('Patient full name is missing in intake.');
+    idFindingsAr.push('اسم المريض الكامل مفقود في سجل الاستقبال.');
   } else {
     idEvidence.push(`Documented patient name: ${intake.patientName.trim()}`);
+    idEvidenceAr.push(`اسم المريض المسجل: ${intake.patientName.trim()}`);
   }
   if (!intake.patientId.trim()) {
     idStatus = 'FAIL';
     idFindings.push('Unique patient ID / MRN is missing in intake.');
+    idFindingsAr.push('الرقم التعريفي الموحد للمريض (ID / MRN) مفقود في سجل الاستقبال.');
   } else {
     idEvidence.push(`Documented patient ID: ${intake.patientId.trim()}`);
+    idEvidenceAr.push(`الرقم التعريفي المسجل: ${intake.patientId.trim()}`);
   }
   if (!intake.clinicianName.trim()) {
     if (idStatus === 'PASS') idStatus = 'WARNING';
     idFindings.push('Attending/documenting clinician name is blank.');
+    idFindingsAr.push('اسم الطبيب المسؤول غير مسجل بعد.');
   }
   if (
     identityLock.locked &&
@@ -536,11 +565,18 @@ export async function runFourPillarAudit(params: {
     idFindings.push(
       'Identity mismatch detected between the locked verification gate and current intake identifiers.'
     );
+    idFindingsAr.push(
+      'تم رصد عدم تطابق بين بيانات بوابة قفل الهوية وبيانات الاستقبال الحالية.'
+    );
   } else if (identityLock.locked) {
     idEvidence.push('Name/ID Lock Judge Gate confirmed and matched.');
+    idEvidenceAr.push('تم تأكيد وقفل الاسم والرقم التعريفي بنجاح في بوابة الاعتماد.');
   } else if (idStatus !== 'FAIL') {
     idEvidence.push(
       'Intake Name and ID are present and consistent; click Lock in the Judge Gate when ready for final sign-off.'
+    );
+    idEvidenceAr.push(
+      'اسم المريض والرقم التعريفي متطابقان؛ اضغط «تأكيد وقفل هوية المريض» في البوابة عند الجاهزية للتوقيع.'
     );
   }
 
@@ -553,17 +589,32 @@ export async function runFourPillarAudit(params: {
       idFindings.length > 0
         ? idFindings
         : ['Patient name and unique identifier are present and consistent.'],
+    findingsAr:
+      idFindingsAr.length > 0
+        ? idFindingsAr
+        : ['اسم المريض والرقم التعريفي موجودان ومتطابقان.'],
     supportingEvidence: idEvidence,
+    supportingEvidenceAr: idEvidenceAr,
     recommendedCorrection:
       idStatus === 'PASS'
         ? 'Identity verified.'
         : 'Enter complete patient name and unique ID in intake and confirm consistency in the Judge Gate.',
+    recommendedCorrectionAr:
+      idStatus === 'PASS'
+        ? 'تم التحقق من هوية المريض.'
+        : 'أدخل اسم المريض الكامل والرقم التعريفي في الاستقبال وأكد التطابق في بوابة القفل.',
     clinicianActionRequired:
       idStatus === 'PASS'
         ? identityLock.locked
           ? 'No further action needed.'
           : 'Lock identity in the Judge Gate below before signing.'
         : 'Confirm patient Name and ID match the intended patient.',
+    clinicianActionRequiredAr:
+      idStatus === 'PASS'
+        ? identityLock.locked
+          ? 'لا يلزم إجراء إضافي.'
+          : 'اقفل هوية المريض في البوابة أدناه قبل التوقيع.'
+        : 'تأكد من مطابقة اسم المريض ورقمه التعريفي للمريض المقصود.',
   };
 
   const audit4 = computeEvidenceCodingAudit(structured, pubmed);
@@ -578,9 +629,13 @@ export async function runFourPillarAudit(params: {
         titleEn: 'Audit 2 — Clinical Completeness',
         status: 'FAIL',
         findings: ['Structured clinical analysis has not been run yet.'],
+        findingsAr: ['لم يتم تشغيل التحليل السريري المنظم بعد.'],
         supportingEvidence: [],
+        supportingEvidenceAr: [],
         recommendedCorrection: 'Run "Analyze & Structure Clinical Information" in Tab 1.',
+        recommendedCorrectionAr: 'اضغط «تحليل وتنظيم المعلومات السريرية» في التبويب الأول.',
         clinicianActionRequired: 'Return to Tab 1 and analyze clinical notes.',
+        clinicianActionRequiredAr: 'ارجع إلى التبويب الأول وشغّل تحليل الملاحظات.',
       },
       {
         id: 'clinical_consistency_safety',
@@ -588,9 +643,13 @@ export async function runFourPillarAudit(params: {
         titleEn: 'Audit 3 — Clinical Consistency & Safety',
         status: 'FAIL',
         findings: ['Clinical safety evaluation requires structured encounter data.'],
+        findingsAr: ['يتطلب تقييم السلامة السريرية وجود بيانات منظمة للحالة.'],
         supportingEvidence: [],
+        supportingEvidenceAr: [],
         recommendedCorrection: 'Complete intake analysis before safety validation.',
+        recommendedCorrectionAr: 'أكمل تحليل الاستقبال قبل فحص السلامة.',
         clinicianActionRequired: 'Analyze encounter in Tab 1 first.',
+        clinicianActionRequiredAr: 'حلل الحالة في التبويب الأول أولاً.',
       },
       audit4,
     ];
@@ -601,27 +660,38 @@ export async function runFourPillarAudit(params: {
     completeness: {
       status: AuditStatus;
       findings: string[];
+      findingsAr: string[];
       supportingEvidence: string[];
+      supportingEvidenceAr: string[];
       recommendedCorrection: string;
+      recommendedCorrectionAr: string;
       clinicianActionRequired: string;
+      clinicianActionRequiredAr: string;
     };
     consistencyAndSafety: {
       status: AuditStatus;
       findings: string[];
+      findingsAr: string[];
       supportingEvidence: string[];
+      supportingEvidenceAr: string[];
       recommendedCorrection: string;
+      recommendedCorrectionAr: string;
       clinicianActionRequired: string;
+      clinicianActionRequiredAr: string;
     };
   }>({
-    systemInstruction: `You are a clinical safety auditor evaluating structured medical documentation.
-Evaluate ONLY based on provided data (zero fabrication).
+    systemInstruction: `You are a clinical safety auditor evaluating structured medical documentation, fluent in Egyptian Arabic dialect (العامية المصرية), MSA, and English clinical prose.
+
+${EGYPTIAN_CLINICAL_GLOSSARY_PROMPT}
+
+Evaluate ONLY based on provided data (zero fabrication). Provide every field in BOTH clear English and clear patient/clinician-friendly Arabic (Egyptian-aligned clinical Arabic for *Ar fields).
 1. Audit 2 (Clinical Completeness):
    - Physical examination and vital signs are OPTIONAL across clinical encounters (e.g., telemedicine, follow-up visits, medication/lab reviews, consultations, or when marked optional).
    - NEVER return FAIL merely because physical examination or vital signs were not performed or not recorded, nor for incomplete historical details (such as missing exact strength/frequency of patient-reported prior medications) when the encounter has a documented clinical complaint/context and assessment or plan.
    - Reserve FAIL strictly for empty or clinically unusable records where BOTH the reason for encounter/clinical narrative AND the assessment/plan are completely absent.
    - Use WARNING (overridable by clinician) when helpful clinical details are incomplete (such as missing current medication dosages, frequencies, or follow-up timing).
    - Use PASS when the core encounter narrative and clinical assessment or plan are documented, even without physical examination or vital signs. Do NOT penalize for clinically irrelevant specialty fields.
-2. Audit 3 (Clinical Consistency & Safety): Check for contradictions between symptoms, exam, diagnosis, and plan; medication dose/route/frequency omissions; documented allergies conflicting with prescribed/listed drugs; OpenFDA warnings/contraindications; unsupported diagnostic conclusions; and urgent clinical red flags. Do NOT treat omitted physical examination or vital signs alone as a safety FAIL. Use FAIL for severe safety contradictions or allergy/red-flag conflicts, WARNING for moderate gaps/incomplete dosing, PASS only when safe and consistent.`,
+2. Audit 3 (Clinical Consistency & Safety): Check for contradictions between symptoms, exam, diagnosis, and plan; medication dose/route/frequency omissions; documented allergies (including Egyptian phrasing like "حساسية من البنسلين" conflicting with Augmentin/Amoxicillin, or NSAID intolerance with Brufen/Cataflam) conflicting with prescribed/listed drugs; OpenFDA warnings/contraindications; unsupported diagnostic conclusions; and urgent Egyptian Arabic or English clinical red flags (e.g. "وجع في الصدر بيسمع في الكتف الشمال", "نهجان وهو نايم", "تقل في اللسان"). Do NOT treat omitted physical examination or vital signs alone as a safety FAIL. Use FAIL for severe safety contradictions or allergy/red-flag conflicts, WARNING for moderate gaps/incomplete dosing, PASS only when safe and consistent.`,
     prompt: JSON.stringify({
       redactedIntake: safetyContext,
       soapSummary: structured.soapSummary,
@@ -644,16 +714,24 @@ Evaluate ONLY based on provided data (zero fabrication).
           properties: {
             status: { type: Type.STRING },
             findings: { type: Type.ARRAY, items: { type: Type.STRING } },
+            findingsAr: { type: Type.ARRAY, items: { type: Type.STRING } },
             supportingEvidence: { type: Type.ARRAY, items: { type: Type.STRING } },
+            supportingEvidenceAr: { type: Type.ARRAY, items: { type: Type.STRING } },
             recommendedCorrection: { type: Type.STRING },
+            recommendedCorrectionAr: { type: Type.STRING },
             clinicianActionRequired: { type: Type.STRING },
+            clinicianActionRequiredAr: { type: Type.STRING },
           },
           required: [
             'status',
             'findings',
+            'findingsAr',
             'supportingEvidence',
+            'supportingEvidenceAr',
             'recommendedCorrection',
+            'recommendedCorrectionAr',
             'clinicianActionRequired',
+            'clinicianActionRequiredAr',
           ],
         },
         consistencyAndSafety: {
@@ -661,29 +739,38 @@ Evaluate ONLY based on provided data (zero fabrication).
           properties: {
             status: { type: Type.STRING },
             findings: { type: Type.ARRAY, items: { type: Type.STRING } },
+            findingsAr: { type: Type.ARRAY, items: { type: Type.STRING } },
             supportingEvidence: { type: Type.ARRAY, items: { type: Type.STRING } },
+            supportingEvidenceAr: { type: Type.ARRAY, items: { type: Type.STRING } },
             recommendedCorrection: { type: Type.STRING },
+            recommendedCorrectionAr: { type: Type.STRING },
             clinicianActionRequired: { type: Type.STRING },
+            clinicianActionRequiredAr: { type: Type.STRING },
           },
           required: [
             'status',
             'findings',
+            'findingsAr',
             'supportingEvidence',
+            'supportingEvidenceAr',
             'recommendedCorrection',
+            'recommendedCorrectionAr',
             'clinicianActionRequired',
+            'clinicianActionRequiredAr',
           ],
         },
       },
       required: ['completeness', 'consistencyAndSafety'],
     },
     preferredProvider,
+    validateOutput: (data) => validateAuditOutput(data),
   });
 
   const normStatus = (s: string): AuditStatus =>
     s === 'PASS' || s === 'WARNING' || s === 'FAIL' ? s : 'WARNING';
 
   const isOptionalExamOrVitalsFinding = (msg: string): boolean =>
-    /physical\s*exam|clinical\s*exam|objective\s*exam|vital\s*signs|vitals|فحص\s*سريري|علامات\s*حيوية|examination\s*(not\s*performed|missing|omitted|unrecorded|not\s*recorded|absent)/i.test(
+    /physical\s*exam|clinical\s*exam|objective\s*exam|vital\s*signs|vitals|فحص\s*سريري|علامات\s*حيوية|الفحص\s*البدني|examination\s*(not\s*performed|missing|omitted|unrecorded|not\s*recorded|absent)/i.test(
       msg
     );
 
@@ -696,29 +783,41 @@ Evaluate ONLY based on provided data (zero fabrication).
   );
 
   const rawCompletenessFindings = aiAuditResp.data.completeness.findings || [];
+  const rawCompletenessFindingsAr = aiAuditResp.data.completeness.findingsAr || [];
   const filteredCompletenessFindings = rawCompletenessFindings.filter(
     (f) => !isOptionalExamOrVitalsFinding(f)
   );
+  const filteredCompletenessFindingsAr = rawCompletenessFindingsAr.filter(
+    (f) => !isOptionalExamOrVitalsFinding(f)
+  );
   const hadExamOrVitalsNote =
-    filteredCompletenessFindings.length < rawCompletenessFindings.length;
+    filteredCompletenessFindings.length < rawCompletenessFindings.length ||
+    filteredCompletenessFindingsAr.length < rawCompletenessFindingsAr.length;
 
   let audit2Status = normStatus(aiAuditResp.data.completeness.status);
   const completenessEvidence = [...(aiAuditResp.data.completeness.supportingEvidence || [])];
+  const completenessEvidenceAr = [...(aiAuditResp.data.completeness.supportingEvidenceAr || [])];
   if (hadExamOrVitalsNote || intake.encounterWithoutExam) {
     completenessEvidence.push(
       'Physical examination and vital signs are optional for this encounter type.'
     );
+    completenessEvidenceAr.push(
+      'الفحص السريري والعلامات الحيوية اختياريان لهذا النوع من الزيارات.'
+    );
   }
 
   let finalCompletenessFindings = filteredCompletenessFindings;
+  let finalCompletenessFindingsAr = filteredCompletenessFindingsAr;
   if (hasSubstantiveClinicalContent) {
     if (filteredCompletenessFindings.length === 0) {
       audit2Status = 'PASS';
       finalCompletenessFindings = [
         'Core clinical documentation is present; physical examination and vital signs are treated as optional.',
       ];
+      finalCompletenessFindingsAr = [
+        'التوثيق السريري الأساسي مكتمل؛ ويُعامل الفحص السريري والعلامات الحيوية كحقول اختيارية.',
+      ];
     } else if (audit2Status === 'FAIL') {
-      // Incomplete historical details (e.g., medication doses/frequencies) when core encounter exists are warnings, not hard FAILs
       audit2Status = 'WARNING';
     }
   }
@@ -729,15 +828,31 @@ Evaluate ONLY based on provided data (zero fabrication).
     titleEn: 'Audit 2 — Clinical Completeness',
     status: audit2Status,
     findings: finalCompletenessFindings,
+    findingsAr:
+      finalCompletenessFindingsAr.length > 0
+        ? finalCompletenessFindingsAr
+        : finalCompletenessFindings,
     supportingEvidence: completenessEvidence,
+    supportingEvidenceAr:
+      completenessEvidenceAr.length > 0 ? completenessEvidenceAr : completenessEvidence,
     recommendedCorrection:
       audit2Status === 'PASS'
         ? 'Core clinical documentation satisfies completeness requirements.'
         : aiAuditResp.data.completeness.recommendedCorrection,
+    recommendedCorrectionAr:
+      audit2Status === 'PASS'
+        ? 'التوثيق السريري الأساسي يستوفي متطلبات الاكتمال.'
+        : aiAuditResp.data.completeness.recommendedCorrectionAr ||
+          aiAuditResp.data.completeness.recommendedCorrection,
     clinicianActionRequired:
       audit2Status === 'PASS'
         ? 'No further action needed.'
         : aiAuditResp.data.completeness.clinicianActionRequired,
+    clinicianActionRequiredAr:
+      audit2Status === 'PASS'
+        ? 'لا يلزم إجراء إضافي.'
+        : aiAuditResp.data.completeness.clinicianActionRequiredAr ||
+          aiAuditResp.data.completeness.clinicianActionRequired,
   };
 
   const audit3: AuditCheckResult = {
@@ -746,9 +861,23 @@ Evaluate ONLY based on provided data (zero fabrication).
     titleEn: 'Audit 3 — Clinical Consistency & Safety',
     status: normStatus(aiAuditResp.data.consistencyAndSafety.status),
     findings: aiAuditResp.data.consistencyAndSafety.findings,
+    findingsAr:
+      aiAuditResp.data.consistencyAndSafety.findingsAr?.length
+        ? aiAuditResp.data.consistencyAndSafety.findingsAr
+        : aiAuditResp.data.consistencyAndSafety.findings,
     supportingEvidence: aiAuditResp.data.consistencyAndSafety.supportingEvidence,
+    supportingEvidenceAr:
+      aiAuditResp.data.consistencyAndSafety.supportingEvidenceAr?.length
+        ? aiAuditResp.data.consistencyAndSafety.supportingEvidenceAr
+        : aiAuditResp.data.consistencyAndSafety.supportingEvidence,
     recommendedCorrection: aiAuditResp.data.consistencyAndSafety.recommendedCorrection,
+    recommendedCorrectionAr:
+      aiAuditResp.data.consistencyAndSafety.recommendedCorrectionAr ||
+      aiAuditResp.data.consistencyAndSafety.recommendedCorrection,
     clinicianActionRequired: aiAuditResp.data.consistencyAndSafety.clinicianActionRequired,
+    clinicianActionRequiredAr:
+      aiAuditResp.data.consistencyAndSafety.clinicianActionRequiredAr ||
+      aiAuditResp.data.consistencyAndSafety.clinicianActionRequired,
   };
 
   return [audit1, audit2, audit3, audit4];
@@ -757,9 +886,15 @@ Evaluate ONLY based on provided data (zero fabrication).
 export async function buildBilingualPatientPack(params: {
   encounter: EncounterState;
   isFinalSigned: boolean;
-  preferredProvider?: 'gemini' | 'openai';
+  arabicDialect?: ArabicPackDialect;
+  preferredProvider?: AiProviderPreference;
 }): Promise<PatientInstructionPack> {
-  const { encounter, isFinalSigned, preferredProvider } = params;
+  const {
+    encounter,
+    isFinalSigned,
+    arabicDialect = 'egyptian_colloquial',
+    preferredProvider,
+  } = params;
   const { structured, intake, signature, encounterId, documentVersion } = encounter;
 
   if (!structured) {
@@ -804,15 +939,24 @@ export async function buildBilingualPatientPack(params: {
     ],
   };
 
+  const arabicStyleRule =
+    arabicDialect === 'egyptian_colloquial'
+      ? `1. Arabic MUST be written in warm, clear, empathetic Egyptian Arabic dialect (العامية المصرية المبسطة الواضحة) that everyday Egyptian patients immediately understand—e.g. "خد قرص واحد بعد الأكل كل ١٢ ساعة", "لو لا قدر الله حسيت بنهجان جامد أو وجع في الصدر، اطلع على أقرب طوارئ فوراً", "محتاجين نتابع في العيادة بعد أسبوع" — while keeping drug names and safety precautions medically exact.`
+      : `1. Arabic must use clear, empathetic, patient-friendly Modern Standard Arabic (العربية الفصحى المبسطة) for maximum medical clarity.`;
+
   const aiPack = await generateStructuredJson<{
     arabic: PatientInstructionPack['arabic'];
     english: PatientInstructionPack['english'];
   }>({
     systemInstruction: `You are generating a bilingual (Arabic + English) patient instruction pack from a clinician's documented encounter.
 CRITICAL SAFETY & EQUIVALENCE RULES:
-1. Arabic must use clear, empathetic, patient-friendly Arabic (Egyptian Arabic phrasing where natural for daily instructions, clear Modern Standard Arabic for medical clarity).
+${arabicStyleRule}
 2. Arabic and English versions MUST be 100% clinically equivalent—no instructions present in one language and absent in the other.
-3. NEVER add medications, doses, diagnostic claims, or treatments that are NOT present in the approved clinical record. If follow-up or contact info was not documented, explicitly state "Follow up with your treating clinic / راجع عيادتك المعالجة كما يحدد الطبيب" rather than inventing phone numbers or dates.`,
+3. NEVER add medications, doses, diagnostic claims, or treatments that are NOT present in the approved clinical record. If follow-up or contact info was not documented, explicitly state "${
+      arabicDialect === 'egyptian_colloquial'
+        ? 'تابع مع عيادتك المعالجة زي ما حددلك الدكتور / Follow up with your treating clinic'
+        : 'راجع عيادتك المعالجة كما يحدد الطبيب / Follow up with your treating clinic'
+    }" rather than inventing phone numbers or dates.`,
     prompt: JSON.stringify({
       chiefComplaint: intake.chiefComplaint,
       specialty: structured.specialty.primarySpecialtyEn,
@@ -838,6 +982,7 @@ CRITICAL SAFETY & EQUIVALENCE RULES:
       required: ['arabic', 'english'],
     },
     preferredProvider,
+    validateOutput: (data) => validatePatientPackOutput(data, encounter),
   });
 
   const qrPayload = isFinalSigned && signature
@@ -861,6 +1006,7 @@ CRITICAL SAFETY & EQUIVALENCE RULES:
     generatedAt: new Date().toISOString(),
     documentVersion,
     encounterId,
+    arabicDialect,
     arabic: aiPack.data.arabic,
     english: aiPack.data.english,
     qrVerificationPayload: qrPayload,
@@ -870,7 +1016,8 @@ CRITICAL SAFETY & EQUIVALENCE RULES:
 }
 
 export async function generateSyntheticEncounter(
-  preferredProvider?: 'gemini' | 'openai'
+  preferredProvider?: AiProviderPreference,
+  dialect: 'egyptian_ar' | 'mixed' = 'egyptian_ar'
 ): Promise<ClinicalIntakeData> {
   const domains = [
     'Cardiology / Hypertension & Chest Pain',
@@ -883,10 +1030,15 @@ export async function generateSyntheticEncounter(
   ];
   const randomFocus = domains[Math.floor(Math.random() * domains.length)];
 
+  const dialectGuidance =
+    dialect === 'egyptian_ar'
+      ? `Write chiefComplaint, rawNotes, clinicalObservations, medicationHistoryText, and allergiesText predominantly in authentic Egyptian Arabic dialect (العامية المصرية اليومية في العيادات المصرية) mixed naturally with medical terms/Egyptian brand names (like بنادول، أوجمنتين، كونكور، جلوكوفاج، فنتولين، أنتينال، بروفين). Example tone: "المريض جاي يشتكي من نهجان ودوخة وزغللة بقاله ٣ أيام، بياخد كونكور ٥ الصبح بس ساعات بينسى، وعنده حساسية من البنسلين..."`
+      : `Use mixed Arabic (including natural Egyptian Arabic clinical phrasing) and English clinical phrasing as used by clinicians in Egypt, with Egyptian/international brand medications (such as Panadol, Augmentin, Concor, Glucophage, or Ventolin).`;
+
   const resp = await generateStructuredJson<Omit<ClinicalIntakeData, 'attachments'>>({
-    systemInstruction: `Generate a completely fictional, clearly synthetic clinical encounter for software evaluation (NO real patient data). Vary age, sex, Egyptian/Arabic and international brand medications (such as Panadol, Augmentin, Concor, Glucophage, or Ventolin—choose naturally for the scenario), vital signs, and include one subtle documentation gap or ambiguity so the clinical audit console has realistic material to inspect. Focus area: ${randomFocus}.`,
+    systemInstruction: `Generate a completely fictional, clearly synthetic clinical encounter for software evaluation in an Egyptian clinic (NO real patient data). Vary age, sex, Egyptian/Arabic and international brand medications, vital signs, and include one subtle documentation gap or ambiguity so the clinical audit console has realistic material to inspect. Focus area: ${randomFocus}. ${dialectGuidance}`,
     prompt:
-      'Synthesize a realistic outpatient or acute care clinical intake record with unstructured consultation notes (can include mixed Arabic/English clinical phrasing as used by clinicians in Egypt).',
+      'Synthesize a realistic outpatient or acute care clinical intake record with unstructured consultation notes suitable for Egyptian clinical documentation testing.',
     responseSchema: {
       type: Type.OBJECT,
       properties: {
@@ -925,6 +1077,7 @@ export async function generateSyntheticEncounter(
 
   return {
     ...resp.data,
+    patientEmail: '',
     encounterDate: new Date().toISOString().slice(0, 10),
     attachments: [],
   };

@@ -16,12 +16,16 @@ import {
   RefreshCw,
   RotateCcw,
   Send,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import QRCode from 'qrcode';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { getUiCopy } from '../i18n/translations.ts';
-import { inspectGoogleFormApi } from '../services/apiClient.ts';
+import { inspectGoogleFormApi, synthesizeVoiceTtsApi } from '../services/apiClient.ts';
 import type {
+  AiProviderPreference,
+  ArabicPackDialect,
   BilingualInstructionSection,
   ClinicianRole,
   EncounterState,
@@ -47,7 +51,12 @@ import {
 interface Tab3PatientPackProps {
   lang: UiLanguage;
   role: ClinicianRole;
+  preferredProvider: AiProviderPreference;
   encounter: EncounterState;
+  arabicDialect: ArabicPackDialect;
+  groqConfigured: boolean;
+  geminiTtsConfigured: boolean;
+  onChangeArabicDialect: (dialect: ArabicPackDialect) => void;
   generatingDraft: boolean;
   googleFormSubmission: GoogleFormSubmissionState;
   errorMessage: string;
@@ -69,6 +78,7 @@ function InstructionColumn({
   section,
   diagnoses,
   signedTimestamp,
+  headerAction,
   labels,
 }: {
   title: string;
@@ -76,6 +86,7 @@ function InstructionColumn({
   section: BilingualInstructionSection;
   diagnoses: Array<{ code: string; description: string; status: string }>;
   signedTimestamp?: string;
+  headerAction?: ReactNode;
   labels: {
     section2Title: string;
     condition: string;
@@ -97,141 +108,141 @@ function InstructionColumn({
   return (
     <div
       dir={dir}
-      className="rounded-2xl border border-[#1677C8]/20 bg-white p-6 space-y-5 text-sm leading-relaxed text-[#183247]"
+      className="clinical-surface overflow-hidden rounded-2xl text-sm leading-relaxed text-[#0F2744]"
     >
-      <h3 className="border-b border-[#1677C8]/15 pb-3 text-lg font-bold text-[#1677C8]">
-        {title}
-      </h3>
-
-      {/* Section 2: Condition Explanation & ICD-10 Diagnoses */}
-      <div className="space-y-2.5 rounded-xl border border-[#1677C8]/12 bg-[#EFF7FC]/45 p-4">
-        <p className="text-[11px] font-bold uppercase tracking-wide text-[#1677C8]">
-          {labels.section2Title}
-        </p>
-        <div>
-          <h4 className="font-bold text-[#183247]">{labels.condition}</h4>
-          <p className="mt-1 text-[#183247]/85">{section.conditionSummary}</p>
-        </div>
-        {diagnoses.length > 0 && (
-          <div className="border-t border-[#1677C8]/12 pt-2 text-xs">
-            <h4 className="font-bold text-[#183247]">{labels.diagnosesLabel}</h4>
-            <ul className="mt-1 space-y-1 text-[#183247]/85">
-              {diagnoses.map((d, idx) => (
-                <li key={idx} dir="ltr" className={dir === 'rtl' ? 'text-right' : 'text-left'}>
-                  <span className="font-mono font-bold text-[#1677C8]">{d.code}</span>{' '}
-                  <span>— {d.description}</span>{' '}
-                  <span className="text-[#183247]/60">({d.status})</span>
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
+      {/* Header Band */}
+      <div className="clinical-card-header flex flex-wrap items-center justify-between gap-2 px-6 py-4">
+        <h3 className="text-base font-bold text-[#0F2744]">{title}</h3>
+        {headerAction}
       </div>
 
-      {/* Section 3: Medications & Treatment Instructions */}
-      <div className="print-break-inside-avoid space-y-3 rounded-xl border border-[#1677C8]/12 bg-[#EFF7FC]/45 p-4">
-        <p className="text-[11px] font-bold uppercase tracking-wide text-[#1677C8]">
-          {labels.section3Title}
-        </p>
-
-        {section.medicationInstructions.length > 0 && (
+      {/* Hairline-separated Body */}
+      <div className="space-y-5 p-6">
+        {/* Section 2: Condition Explanation & ICD-10 Diagnoses */}
+        <div className="space-y-2.5">
+          <p className="text-xs font-bold text-[#0F766E]">{labels.section2Title}</p>
           <div>
-            <h4 className="font-bold text-[#183247]">{labels.medications}</h4>
-            <div className="mt-2 space-y-2.5">
-              {section.medicationInstructions.map((med, idx) => (
-                <div
-                  key={idx}
-                  className="rounded-xl border border-[#1677C8]/15 bg-white p-3 text-xs"
-                >
-                  <p className="font-bold text-[#1677C8]" dir="auto">
-                    {med.medicationName}
-                  </p>
-                  <p className="mt-1 text-[#183247]/85">{med.purpose}</p>
-                  <p className="mt-1 font-medium text-[#183247]">{med.howToTake}</p>
-                  <p className="mt-1 text-[#B87714]">{med.precautions}</p>
-                </div>
-              ))}
-            </div>
+            <h4 className="text-xs font-bold text-[#0F2744]">{labels.condition}</h4>
+            <p className="mt-1 text-sm text-[#334155]">{section.conditionSummary}</p>
           </div>
-        )}
+          {diagnoses.length > 0 && (
+            <div className="border-t border-[#0F2744]/8 pt-2.5 text-xs">
+              <h4 className="font-bold text-[#0F2744]">{labels.diagnosesLabel}</h4>
+              <ul className="mt-1.5 space-y-1 text-[#334155]">
+                {diagnoses.map((d, idx) => (
+                  <li key={idx} dir="ltr" className={dir === 'rtl' ? 'text-right' : 'text-left'}>
+                    <span className="font-mono font-bold text-[#0F766E]">{d.code}</span>{' '}
+                    <span>— {d.description}</span>{' '}
+                    <span className="text-[#64748B]">({d.status})</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
 
-        {section.treatmentInstructions.length > 0 && (
+        {/* Section 3: Medications & Treatment Instructions */}
+        <div className="print-break-inside-avoid space-y-3 border-t border-[#0F2744]/8 pt-5">
+          <p className="text-xs font-bold text-[#0F766E]">{labels.section3Title}</p>
+
+          {section.medicationInstructions.length > 0 && (
+            <div>
+              <h4 className="text-xs font-bold text-[#0F2744]">{labels.medications}</h4>
+              <div className="mt-2 space-y-2.5">
+                {section.medicationInstructions.map((med, idx) => (
+                  <div
+                    key={idx}
+                    className="rounded-xl border border-[#0F2744]/10 bg-[#F8FAFC]/70 p-3.5 text-xs"
+                  >
+                    <p className="font-bold text-[#0F766E]" dir="auto">
+                      {med.medicationName}
+                    </p>
+                    <p className="mt-1 text-[#334155]">{med.purpose}</p>
+                    <p className="mt-1 font-medium text-[#0F2744]">{med.howToTake}</p>
+                    <p className="mt-1 text-[#B45309]">{med.precautions}</p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {section.treatmentInstructions.length > 0 && (
+            <div>
+              <h4 className="text-xs font-bold text-[#0F2744]">{labels.treatment}</h4>
+              <ul className="mt-1.5 list-disc space-y-1 ps-5 text-xs text-[#334155]">
+                {section.treatmentInstructions.map((item, idx) => (
+                  <li key={idx}>{item}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+
+        {/* Section 4: Warning Signs, Emergency Care, Lifestyle & Diet (Distinct Alert Block) */}
+        <div className="print-break-inside-avoid space-y-3 rounded-xl border border-[#FECACA] bg-[#FEF2F2]/75 p-4 text-xs">
+          <p className="text-xs font-bold text-[#DC2626]">{labels.section4Title}</p>
+
           <div>
-            <h4 className="font-bold text-[#183247]">{labels.treatment}</h4>
-            <ul className="mt-1 list-disc space-y-1 ps-5 text-xs text-[#183247]/85">
-              {section.treatmentInstructions.map((item, idx) => (
+            <h4 className="font-bold text-[#DC2626]">{labels.warnings}</h4>
+            <ul className="mt-1.5 list-disc space-y-1 ps-5 text-[#0F2744]">
+              {section.warningSigns.map((item, idx) => (
                 <li key={idx}>{item}</li>
               ))}
             </ul>
+            <p className="mt-2.5 font-bold text-[#DC2626]">{labels.emergency}</p>
+            <p className="mt-0.5 text-[#0F2744]">{section.emergencyCareInstructions}</p>
           </div>
-        )}
-      </div>
 
-      {/* Section 4: Warning Signs, Emergency Care, Lifestyle & Diet */}
-      <div className="print-break-inside-avoid space-y-3 rounded-xl border border-[#D9534F]/25 bg-[#D9534F]/5 p-4 text-xs">
-        <p className="text-[11px] font-bold uppercase tracking-wide text-[#D9534F]">
-          {labels.section4Title}
-        </p>
+          {(section.lifestyleModifications.length > 0 ||
+            section.dietaryRecommendations.length > 0) && (
+            <div className="grid gap-4 border-t border-[#FECACA] pt-3 sm:grid-cols-2">
+              {section.lifestyleModifications.length > 0 && (
+                <div>
+                  <h4 className="font-bold text-[#0F2744]">{labels.lifestyle}</h4>
+                  <ul className="mt-1 list-disc space-y-1 ps-5 text-[#334155]">
+                    {section.lifestyleModifications.map((item, idx) => (
+                      <li key={idx}>{item}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
 
-        <div>
-          <h4 className="font-bold text-[#D9534F]">{labels.warnings}</h4>
-          <ul className="mt-1.5 list-disc space-y-1 ps-5 text-[#183247]">
-            {section.warningSigns.map((item, idx) => (
-              <li key={idx}>{item}</li>
-            ))}
-          </ul>
-          <p className="mt-2.5 font-bold text-[#D9534F]">{labels.emergency}</p>
-          <p className="mt-0.5 text-[#183247]">{section.emergencyCareInstructions}</p>
+              {section.dietaryRecommendations.length > 0 && (
+                <div>
+                  <h4 className="font-bold text-[#0F2744]">{labels.diet}</h4>
+                  <ul className="mt-1 list-disc space-y-1 ps-5 text-[#334155]">
+                    {section.dietaryRecommendations.map((item, idx) => (
+                      <li key={idx}>{item}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
-        {(section.lifestyleModifications.length > 0 ||
-          section.dietaryRecommendations.length > 0) && (
-          <div className="grid gap-4 border-t border-[#D9534F]/15 pt-3 sm:grid-cols-2">
-            {section.lifestyleModifications.length > 0 && (
-              <div>
-                <h4 className="font-bold text-[#183247]">{labels.lifestyle}</h4>
-                <ul className="mt-1 list-disc space-y-1 ps-5 text-[#183247]/85">
-                  {section.lifestyleModifications.map((item, idx) => (
-                    <li key={idx}>{item}</li>
-                  ))}
-                </ul>
-              </div>
-            )}
-
-            {section.dietaryRecommendations.length > 0 && (
-              <div>
-                <h4 className="font-bold text-[#183247]">{labels.diet}</h4>
-                <ul className="mt-1 list-disc space-y-1 ps-5 text-[#183247]/85">
-                  {section.dietaryRecommendations.map((item, idx) => (
-                    <li key={idx}>{item}</li>
-                  ))}
-                </ul>
-              </div>
-            )}
+        {/* Section 5: Follow-Up Schedule, Contact & Signed Verification */}
+        <div className="space-y-3 border-t border-[#0F2744]/8 pt-5 text-xs">
+          <p className="text-xs font-bold text-[#0F766E]">{labels.section5Title}</p>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <h4 className="font-bold text-[#0F2744]">{labels.followUp}</h4>
+              <p className="mt-1 text-[#334155]">{section.followUpSchedule}</p>
+            </div>
+            <div>
+              <h4 className="font-bold text-[#0F2744]">{labels.contact}</h4>
+              <p className="mt-1 text-[#334155]">{section.contactAndReferral}</p>
+            </div>
           </div>
-        )}
-      </div>
-
-      {/* Section 5: Follow-Up Schedule, Contact & Signed Verification */}
-      <div className="space-y-2.5 rounded-xl border border-[#1677C8]/12 bg-[#EFF7FC]/45 p-4 text-xs">
-        <p className="text-[11px] font-bold uppercase tracking-wide text-[#1677C8]">
-          {labels.section5Title}
-        </p>
-        <div className="grid gap-3 sm:grid-cols-2">
-          <div>
-            <h4 className="font-bold text-[#183247]">{labels.followUp}</h4>
-            <p className="mt-1 text-[#183247]/80">{section.followUpSchedule}</p>
-          </div>
-          <div>
-            <h4 className="font-bold text-[#183247]">{labels.contact}</h4>
-            <p className="mt-1 text-[#183247]/80">{section.contactAndReferral}</p>
-          </div>
+          {signedTimestamp && (
+            <p
+              className="border-t border-[#0F2744]/8 pt-2.5 font-mono tabular-nums text-[11px] text-[#64748B]"
+              dir="ltr"
+            >
+              {labels.timestampLabel}: {new Date(signedTimestamp).toLocaleString()}
+            </p>
+          )}
         </div>
-        {signedTimestamp && (
-          <p className="border-t border-[#1677C8]/12 pt-2 font-mono tabular-nums text-[11px] text-[#183247]/70" dir="ltr">
-            {labels.timestampLabel}: {new Date(signedTimestamp).toLocaleString()}
-          </p>
-        )}
       </div>
     </div>
   );
@@ -240,7 +251,12 @@ function InstructionColumn({
 export function Tab3PatientPack({
   lang,
   role,
+  preferredProvider,
   encounter,
+  arabicDialect,
+  groqConfigured,
+  geminiTtsConfigured,
+  onChangeArabicDialect,
   generatingDraft,
   googleFormSubmission,
   errorMessage,
@@ -252,6 +268,111 @@ export function Tab3PatientPack({
 }: Tab3PatientPackProps) {
   const t = getUiCopy(lang);
   const { structured, signature, patientPack, intake } = encounter;
+  const [ttsLoading, setTtsLoading] = useState(false);
+  const [ttsPlaying, setTtsPlaying] = useState(false);
+  const [ttsError, setTtsError] = useState('');
+  const ttsAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (ttsAudioRef.current) {
+        ttsAudioRef.current.pause();
+        ttsAudioRef.current = null;
+      }
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+    };
+  }, []);
+
+  const handlePlayArabicPackTts = async () => {
+    if (!patientPack) return;
+    if (ttsPlaying) {
+      if (ttsAudioRef.current) {
+        ttsAudioRef.current.pause();
+        ttsAudioRef.current = null;
+      }
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+      setTtsPlaying(false);
+      return;
+    }
+
+    if (ttsAudioRef.current) {
+      ttsAudioRef.current.pause();
+      ttsAudioRef.current = null;
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+
+    const ar = patientPack.arabic;
+    const medsText = ar.medicationInstructions
+      .map((m) => `${m.medicationName}: ${m.howToTake}. ${m.precautions}`)
+      .join(' ');
+    const warningsText = ar.warningSigns.join('، ');
+    const script = [
+      ar.conditionSummary,
+      medsText ? `الأدوية: ${medsText}` : '',
+      warningsText ? `علامات الخطر: ${warningsText}. ${ar.emergencyCareInstructions}` : '',
+      ar.followUpSchedule ? `المتابعة: ${ar.followUpSchedule}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    setTtsError('');
+    setTtsLoading(true);
+    try {
+      const tts = await synthesizeVoiceTtsApi({
+        text: script,
+        styleHint:
+          arabicDialect === 'egyptian_colloquial'
+            ? 'Speak in warm, clear, reassuring Egyptian Arabic colloquial dialect for the patient.'
+            : 'Speak in clear, reassuring Modern Standard Arabic for the patient.',
+        preferredProvider,
+        encounterId: encounter.encounterId,
+        role,
+        clinicianName: intake.clinicianName,
+      });
+
+      if (tts.fallbackBrowserSpeech || !tts.audioBase64) {
+        if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+          const utterance = new SpeechSynthesisUtterance(script);
+          utterance.lang = 'ar-EG';
+          const voices = window.speechSynthesis.getVoices();
+          const arVoice =
+            voices.find((v) => /ar-EG/i.test(v.lang)) ||
+            voices.find((v) => /^ar/i.test(v.lang));
+          if (arVoice) utterance.voice = arVoice;
+          utterance.onend = () => setTtsPlaying(false);
+          utterance.onerror = () => setTtsPlaying(false);
+          setTtsPlaying(true);
+          window.speechSynthesis.speak(utterance);
+          return;
+        }
+        throw new Error('Speech synthesis is unavailable in this browser.');
+      }
+
+      const audio = new Audio(`data:${tts.mimeType};base64,${tts.audioBase64}`);
+      ttsAudioRef.current = audio;
+      setTtsPlaying(true);
+      audio.onended = () => {
+        setTtsPlaying(false);
+        ttsAudioRef.current = null;
+      };
+      audio.onerror = () => {
+        setTtsPlaying(false);
+        ttsAudioRef.current = null;
+      };
+      await audio.play();
+    } catch (err) {
+      setTtsPlaying(false);
+      setTtsError(err instanceof Error ? err.message : 'Unable to generate voice audio.');
+    } finally {
+      setTtsLoading(false);
+    }
+  };
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [formTemplate, setFormTemplate] = useState<GoogleFormTemplate>(() =>
     loadActiveGoogleFormTemplate()
@@ -376,7 +497,7 @@ export function Tab3PatientPack({
       width: 168,
       margin: 1,
       color: {
-        dark: '#183247',
+        dark: '#0F2744',
         light: '#FFFFFF',
       },
     })
@@ -395,9 +516,11 @@ export function Tab3PatientPack({
   if (!structured) {
     return (
       <div className="clinical-surface rounded-2xl p-10 text-center">
-        <FileCheck2 className="mx-auto h-8 w-8 text-[#1677C8]" />
-        <h2 className="mt-3 text-lg font-bold text-[#183247]">{t.packTabTitle}</h2>
-        <p className="mt-2 text-sm text-[#183247]/70">{t.emptyWorkspaceHint}</p>
+        <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-[#F0FDFA] text-[#0D9488] ring-1 ring-[#0D9488]/20">
+          <FileCheck2 className="h-6 w-6" />
+        </div>
+        <h2 className="mt-3.5 text-lg font-bold tracking-tight text-[#0F2744]">{t.packTabTitle}</h2>
+        <p className="mt-1.5 text-sm text-[#475569]">{t.emptyWorkspaceHint}</p>
       </div>
     );
   }
@@ -413,13 +536,13 @@ export function Tab3PatientPack({
   }));
 
   return (
-    <div className="space-y-6">
-      {/* Control Header (Hidden in print) */}
-      <section className="no-print clinical-surface rounded-2xl p-6 space-y-4">
-        <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+    <div className="space-y-5">
+      {/* Compact Control Header (Hidden in print) */}
+      <section className="no-print clinical-surface rounded-2xl px-6 py-4.5 space-y-4">
+        <div className="flex flex-col gap-3.5 lg:flex-row lg:items-center lg:justify-between">
           <div>
-            <h1 className="text-2xl font-bold text-[#183247]">{t.packTabTitle}</h1>
-            <p className="mt-1 text-xs text-[#183247]/75">
+            <h1 className="text-xl font-bold tracking-tight text-[#0F2744]">{t.packTabTitle}</h1>
+            <p className="mt-0.5 text-xs text-[#475569]">
               {isSignedFinal
                 ? t.packSignedBanner
                 : lang === 'ar'
@@ -428,26 +551,58 @@ export function Tab3PatientPack({
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
+            {/* Arabic Dialect Selector */}
+            <div
+              role="group"
+              aria-label={lang === 'ar' ? 'لهجة تعليمات المريض' : 'Patient Arabic Dialect'}
+              className="inline-flex items-center gap-1 rounded-lg border border-[#0F2744]/12 bg-[#F8FAFC] p-1"
+            >
+              <button
+                type="button"
+                disabled={generatingDraft}
+                onClick={() => onChangeArabicDialect('egyptian_colloquial')}
+                className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                  arabicDialect === 'egyptian_colloquial'
+                    ? 'bg-[#0F2744] text-white shadow-xs'
+                    : 'text-[#475569] hover:text-[#0F2744]'
+                }`}
+              >
+                {lang === 'ar' ? 'العامية المصرية المبسطة' : 'Egyptian Colloquial'}
+              </button>
+              <button
+                type="button"
+                disabled={generatingDraft}
+                onClick={() => onChangeArabicDialect('msa')}
+                className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                  arabicDialect === 'msa'
+                    ? 'bg-[#0F2744] text-white shadow-xs'
+                    : 'text-[#475569] hover:text-[#0F2744]'
+                }`}
+              >
+                {lang === 'ar' ? 'العربية الفصحى' : 'Modern Standard (MSA)'}
+              </button>
+            </div>
+
             {!isSignedFinal && (
               <>
                 <button
                   type="button"
                   onClick={onGenerateDraftPreview}
                   disabled={generatingDraft}
-                  className="inline-flex items-center gap-2 rounded-lg border border-[#1677C8]/30 bg-white px-4 py-2 text-xs font-semibold text-[#1677C8] hover:bg-[#EFF7FC] cursor-pointer"
+                  className="inline-flex items-center gap-2 rounded-lg border border-[#0F2744]/15 bg-white px-4 py-2 text-xs font-semibold text-[#0F2744] transition-colors hover:bg-[#F8FAFC] cursor-pointer"
                 >
                   {generatingDraft ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0D9488]" />
                   ) : (
-                    <Eye className="h-4 w-4" />
+                    <Eye className="h-3.5 w-3.5 text-[#0D9488]" />
                   )}
                   <span>{t.generateDraftPreviewBtn}</span>
                 </button>
                 <button
                   type="button"
                   onClick={onGoToAudit}
-                  className="rounded-lg bg-[#1677C8] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1262A7] cursor-pointer"
+                  className="rounded-lg bg-[#0F2744] px-4 py-2 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-[#1E3A5F] cursor-pointer"
                 >
                   {t.navTab2}
                 </button>
@@ -471,12 +626,12 @@ export function Tab3PatientPack({
                       emailEntryKey: effectiveEmailEntryKey,
                     })
                   }
-                  className="inline-flex items-center gap-2 rounded-lg bg-[#239B75] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#1D8262] disabled:opacity-60 cursor-pointer"
+                  className="inline-flex items-center gap-2 rounded-lg bg-[#059669] px-4 py-2 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-[#047857] disabled:opacity-60 cursor-pointer"
                 >
                   {googleFormSubmission.status === 'submitting' ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   ) : (
-                    <Send className="h-4 w-4" />
+                    <Send className="h-3.5 w-3.5" />
                   )}
                   <span>
                     {googleFormSubmission.status === 'submitting'
@@ -493,7 +648,7 @@ export function Tab3PatientPack({
                     target="_blank"
                     rel="noopener noreferrer"
                     onClick={() => onGoogleFormExported?.('opened')}
-                    className="inline-flex items-center gap-2 rounded-lg border border-[#239B75]/35 bg-white px-3.5 py-2 text-xs font-semibold text-[#239B75] transition-colors hover:bg-[#EFF7FC] cursor-pointer"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#059669]/30 bg-[#ECFDF5] px-3.5 py-2 text-xs font-semibold text-[#059669] transition-colors hover:bg-[#D1FAE5] cursor-pointer"
                   >
                     <span>{t.sendToGoogleFormBtn}</span>
                     <ExternalLink className="h-3.5 w-3.5" />
@@ -509,12 +664,12 @@ export function Tab3PatientPack({
                       onGoogleFormExported?.('copied');
                       setTimeout(() => setCopiedUrl(false), 2200);
                     }}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#1677C8]/25 bg-white px-3.5 py-2 text-xs font-semibold text-[#1677C8] hover:bg-[#EFF7FC] cursor-pointer"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#0F2744]/15 bg-white px-3.5 py-2 text-xs font-semibold text-[#0F2744] transition-colors hover:bg-[#F8FAFC] cursor-pointer"
                   >
                     {copiedUrl ? (
-                      <Check className="h-3.5 w-3.5" />
+                      <Check className="h-3.5 w-3.5 text-[#059669]" />
                     ) : (
-                      <Copy className="h-3.5 w-3.5" />
+                      <Copy className="h-3.5 w-3.5 text-[#0D9488]" />
                     )}
                     <span>{copiedUrl ? t.copiedGoogleFormUrl : t.copyGoogleFormUrlBtn}</span>
                   </button>
@@ -523,9 +678,9 @@ export function Tab3PatientPack({
                 <button
                   type="button"
                   onClick={() => window.print()}
-                  className="inline-flex items-center gap-2 rounded-lg bg-[#1677C8] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1262A7] cursor-pointer"
+                  className="inline-flex items-center gap-2 rounded-lg bg-[#0F2744] px-4 py-2 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-[#1E3A5F] cursor-pointer"
                 >
-                  <Printer className="h-4 w-4" />
+                  <Printer className="h-3.5 w-3.5 text-[#5EEAD4]" />
                   <span>{t.printPdfBtn}</span>
                 </button>
               </>
@@ -535,17 +690,17 @@ export function Tab3PatientPack({
 
         {/* Auto-Submission Status Banner */}
         {isSignedFinal && googleFormSubmission.status === 'submitting' && (
-          <div className="flex items-center gap-2.5 rounded-xl border border-[#1677C8]/30 bg-[#EFF7FC] px-4 py-3 text-xs font-medium text-[#1677C8]">
+          <div className="flex items-center gap-2.5 rounded-xl border border-[#0D9488]/25 bg-[#F0FDFA] px-4 py-2.5 text-xs font-medium text-[#0F766E]">
             <Loader2 className="h-4 w-4 animate-spin shrink-0" />
             <span>{t.submittingGoogleFormBtn}</span>
           </div>
         )}
 
         {isSignedFinal && googleFormSubmission.status === 'submitted' && (
-          <div className="space-y-1.5 rounded-xl border border-[#239B75]/35 bg-[#239B75]/10 px-4 py-3 text-xs font-medium text-[#183247]">
+          <div className="space-y-1.5 rounded-xl border border-[#059669]/25 bg-[#ECFDF5] px-4 py-3 text-xs font-medium text-[#0F2744]">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <CheckCircle2 className="h-4 w-4 text-[#239B75] shrink-0" />
+                <CheckCircle2 className="h-4 w-4 text-[#059669] shrink-0" />
                 <span>
                   {lang === 'ar'
                     ? `تم إرسال حزمة التعليمات تلقائياً وتسجيلها في نموذج Google (${googleFormSubmission.fieldsSubmitted || mappedFields.length} حقول)`
@@ -553,7 +708,7 @@ export function Tab3PatientPack({
                 </span>
               </div>
               {googleFormSubmission.submittedAt && (
-                <span className="font-mono tabular-nums text-[11px] text-[#183247]/70" dir="ltr">
+                <span className="font-mono tabular-nums text-[11px] text-[#475569]" dir="ltr">
                   {new Date(googleFormSubmission.submittedAt).toLocaleString()}
                 </span>
               )}
@@ -561,7 +716,7 @@ export function Tab3PatientPack({
 
             {googleFormSubmission.emailFieldStatus === 'submitted_dedicated' &&
               googleFormSubmission.usedEmailEntryKey && (
-                <p className="text-[11px] text-[#239B75] font-semibold">
+                <p className="text-[11px] font-semibold text-[#059669]">
                   {lang === 'ar'
                     ? `تم إرسال البريد الإلكتروني للمريض في حقله المخصص فقط (${googleFormSubmission.usedEmailEntryKey}).`
                     : `Patient email recorded in its dedicated email-only field (${googleFormSubmission.usedEmailEntryKey}).`}
@@ -569,7 +724,7 @@ export function Tab3PatientPack({
               )}
 
             {googleFormSubmission.emailFieldStatus === 'not_on_form' && (
-              <p className="text-[11px] text-[#B87714] font-medium">
+              <p className="text-[11px] font-medium text-[#B45309]">
                 {lang === 'ar'
                   ? 'تم إرسال الحقول السريرية الخمسة بنجاح. لتسجيل البريد الإلكتروني في حقل مستقل بالنموذج، أضف سؤال «البريد الإلكتروني للمريض» في Google Forms ثم اضغط «تحديث الحقول» وأعد الإرسال.'
                   : 'The 5 clinical fields were submitted. To record Patient Email in its own dedicated column on the form, add a "Patient Email" question in Google Forms, click "Sync Form", and resubmit.'}
@@ -579,7 +734,7 @@ export function Tab3PatientPack({
         )}
 
         {isSignedFinal && googleFormSubmission.status === 'error' && (
-          <div className="flex items-start gap-2.5 rounded-xl border border-[#D9534F]/35 bg-[#D9534F]/10 px-4 py-3 text-xs text-[#D9534F]">
+          <div className="flex items-start gap-2.5 rounded-xl border border-[#FECACA] bg-[#FEF2F2] px-4 py-3 text-xs text-[#DC2626]">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
             <span>{googleFormSubmission.errorMessage || 'Google Form submission failed.'}</span>
           </div>
@@ -587,11 +742,11 @@ export function Tab3PatientPack({
 
         {/* Dedicated Patient Email (Email Only) & Google Form Entry Mapping */}
         {isSignedFinal && (
-          <div className="space-y-3 rounded-xl border border-[#1677C8]/20 bg-[#EFF7FC]/70 p-4">
+          <div className="space-y-3 rounded-xl border border-[#0F2744]/10 bg-[#F8FAFC] p-4">
             <div className="grid gap-3 md:grid-cols-12 items-end">
               <label className="block text-xs md:col-span-6">
-                <span className="mb-1.5 flex items-center gap-1.5 font-semibold text-[#183247]">
-                  <Mail className="h-3.5 w-3.5 text-[#1677C8]" />
+                <span className="mb-1.5 flex items-center gap-1.5 font-semibold text-[#334155]">
+                  <Mail className="h-3.5 w-3.5 text-[#0D9488]" />
                   <span>
                     {lang === 'ar'
                       ? 'البريد الإلكتروني للمريض (حقل بريد إلكتروني فقط)'
@@ -606,16 +761,14 @@ export function Tab3PatientPack({
                   placeholder="patient@example.com"
                   value={intake.patientEmail || ''}
                   onChange={(e) => onUpdatePatientEmail(e.target.value)}
-                  className={`w-full rounded-lg border bg-white px-3 py-1.5 font-mono text-xs text-[#183247] focus:outline-none ${
-                    !isPatientEmailValid
-                      ? 'border-[#D9534F] focus:border-[#D9534F]'
-                      : 'border-[#1677C8]/25 focus:border-[#1677C8]'
+                  className={`clinical-input w-full rounded-lg px-3 py-1.5 font-mono text-xs ${
+                    !isPatientEmailValid ? '!border-[#DC2626]' : ''
                   }`}
                 />
               </label>
 
               <label className="block text-xs md:col-span-4">
-                <span className="mb-1.5 block font-semibold text-[#183247]">
+                <span className="mb-1.5 block font-semibold text-[#334155]">
                   {lang === 'ar'
                     ? 'معرف حقل البريد المستقل في Google Form'
                     : 'Dedicated Google Form Email Entry ID'}
@@ -638,7 +791,7 @@ export function Tab3PatientPack({
                       // Ignore storage write errors
                     }
                   }}
-                  className="w-full rounded-lg border border-[#1677C8]/25 bg-white px-3 py-1.5 font-mono text-xs text-[#183247] focus:border-[#1677C8] focus:outline-none"
+                  className="clinical-input w-full rounded-lg px-3 py-1.5 font-mono text-xs"
                 />
               </label>
 
@@ -647,12 +800,12 @@ export function Tab3PatientPack({
                   type="button"
                   disabled={inspectingForm}
                   onClick={() => void handleInspectLiveForm(formTemplate.baseUrl)}
-                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#1677C8]/30 bg-white px-3 py-1.5 text-xs font-semibold text-[#1677C8] hover:bg-[#EFF7FC] cursor-pointer"
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#0F2744]/15 bg-white px-3 py-1.5 text-xs font-semibold text-[#0F2744] transition-colors hover:border-[#0D9488]/40 hover:bg-[#F0FDFA] hover:text-[#0F766E] cursor-pointer"
                 >
                   {inspectingForm ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0D9488]" />
                   ) : (
-                    <RefreshCw className="h-3.5 w-3.5" />
+                    <RefreshCw className="h-3.5 w-3.5 text-[#0D9488]" />
                   )}
                   <span>{lang === 'ar' ? 'تحديث الحقول' : 'Sync Form'}</span>
                 </button>
@@ -660,14 +813,14 @@ export function Tab3PatientPack({
             </div>
 
             {!isPatientEmailValid && (
-              <p className="text-[11px] font-medium text-[#D9534F]">
+              <p className="text-[11px] font-medium text-[#DC2626]">
                 {lang === 'ar'
                   ? 'يرجى إدخال بريد إلكتروني صالح فقط (مثال: patient@domain.com) قبل الإرسال.'
                   : 'Please enter a valid email address only (e.g., patient@domain.com) before submitting.'}
               </p>
             )}
 
-            <p className="text-[11px] text-[#183247]/70">
+            <p className="text-[11px] text-[#64748B]">
               {effectiveEmailEntryKey
                 ? lang === 'ar'
                   ? `متصل بحقل البريد المخصص في النموذج: ${effectiveEmailEntryKey}`
@@ -680,12 +833,12 @@ export function Tab3PatientPack({
         )}
 
         {isSignedFinal && mappedFields.length > 0 && (
-          <div className="border-t border-[#1677C8]/12 pt-3">
+          <div className="border-t border-[#0F2744]/8 pt-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <button
                 type="button"
                 onClick={() => setShowFormFields((v) => !v)}
-                className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#1677C8] hover:underline cursor-pointer"
+                className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0F766E] hover:underline cursor-pointer"
               >
                 {showFormFields ? (
                   <ChevronUp className="h-3.5 w-3.5" />
@@ -695,7 +848,7 @@ export function Tab3PatientPack({
                 <span>{t.customizeFormFieldsBtn}</span>
               </button>
 
-              <span className="text-[11px] font-medium text-[#183247]/65">
+              <span className="text-[11px] font-medium text-[#64748B]">
                 {formTemplate.isCustom
                   ? lang === 'ar'
                     ? `نموذج مخصص نشط (${mappedFields.length} حقول)`
@@ -707,12 +860,12 @@ export function Tab3PatientPack({
             </div>
 
             {showFormFields && (
-              <div className="mt-3 space-y-4 rounded-xl border border-[#1677C8]/15 bg-[#EFF7FC]/60 p-4">
+              <div className="mt-3 space-y-4 rounded-xl border border-[#0F2744]/10 bg-[#F8FAFC] p-4">
                 {/* Custom Pre-Fill Google Form URL Inserter */}
-                <div className="space-y-2 rounded-xl border border-[#1677C8]/20 bg-white p-3.5 text-xs">
+                <div className="space-y-2 rounded-xl border border-[#0F2744]/10 bg-white p-3.5 text-xs">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-1.5 font-bold text-[#183247]">
-                      <Link2 className="h-3.5 w-3.5 text-[#1677C8]" />
+                    <span className="inline-flex items-center gap-1.5 font-bold text-[#0F2744]">
+                      <Link2 className="h-3.5 w-3.5 text-[#0D9488]" />
                       <span>
                         {lang === 'ar'
                           ? 'إدخال رابط نموذج Google المعبأ مسبقاً (اختياري)'
@@ -723,7 +876,7 @@ export function Tab3PatientPack({
                       <button
                         type="button"
                         onClick={handleResetDefaultForm}
-                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#1677C8] hover:underline cursor-pointer"
+                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0F766E] hover:underline cursor-pointer"
                       >
                         <RotateCcw className="h-3 w-3" />
                         <span>
@@ -733,7 +886,7 @@ export function Tab3PatientPack({
                     )}
                   </div>
 
-                  <p className="text-[11px] text-[#183247]/65">
+                  <p className="text-[11px] text-[#64748B]">
                     {lang === 'ar'
                       ? 'الصق رابط «الحصول على الرابط المعبأ مسبقاً» من Google Forms ليتم استخراج معرفات الحقول (entry.*) وتعبئتها تلقائياً.'
                       : 'Paste a Google Forms "Get pre-filled link" URL containing entry.* parameters to automatically map and pre-fill your own form.'}
@@ -746,19 +899,19 @@ export function Tab3PatientPack({
                       value={customFormUrlInput}
                       onChange={(e) => setCustomFormUrlInput(e.target.value)}
                       placeholder={DEFAULT_GOOGLE_FORM_PREFILL_URL}
-                      className="flex-1 min-w-[260px] rounded-lg border border-[#1677C8]/25 bg-white px-3 py-1.5 font-mono text-[11px] text-[#183247] focus:border-[#1677C8] focus:outline-none"
+                      className="clinical-input flex-1 min-w-[260px] rounded-lg px-3 py-1.5 font-mono text-[11px]"
                     />
                     <button
                       type="button"
                       onClick={handleApplyCustomForm}
-                      className="rounded-lg bg-[#1677C8] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#1262A7] cursor-pointer"
+                      className="rounded-lg bg-[#0F2744] px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#1E3A5F] cursor-pointer"
                     >
                       {lang === 'ar' ? 'اعتماد النموذج' : 'Use This Form'}
                     </button>
                   </div>
 
                   {customFormError && (
-                    <p className="text-[11px] font-medium text-[#D9534F]">{customFormError}</p>
+                    <p className="text-[11px] font-medium text-[#DC2626]">{customFormError}</p>
                   )}
                 </div>
 
@@ -773,7 +926,7 @@ export function Tab3PatientPack({
                           : ''
                       }`}
                     >
-                      <span className="mb-1 block font-semibold text-[#183247]">
+                      <span className="mb-1 block font-semibold text-[#334155]">
                         {lang === 'ar' ? field.labelAr : field.labelEn}
                       </span>
                       {field.isEmailOnly ? (
@@ -793,7 +946,7 @@ export function Tab3PatientPack({
                               )
                             );
                           }}
-                          className="w-full rounded-lg border border-[#1677C8]/20 bg-white px-3 py-2 font-mono text-xs text-[#183247] focus:border-[#1677C8] focus:outline-none"
+                          className="clinical-input w-full rounded-lg px-3 py-2 font-mono text-xs"
                         />
                       ) : (
                         <textarea
@@ -808,7 +961,7 @@ export function Tab3PatientPack({
                               )
                             );
                           }}
-                          className="w-full rounded-lg border border-[#1677C8]/20 bg-white p-2 text-xs text-[#183247] focus:border-[#1677C8] focus:outline-none"
+                          className="clinical-input w-full rounded-lg p-2.5 text-xs"
                         />
                       )}
                     </label>
@@ -820,14 +973,14 @@ export function Tab3PatientPack({
         )}
 
         {!isSignedFinal && (
-          <div className="flex items-start gap-2.5 rounded-xl border border-[#E5A23B]/45 bg-[#E5A23B]/10 p-3.5 text-xs font-semibold text-[#183247]">
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#E5A23B]" />
+          <div className="flex items-start gap-2.5 rounded-xl border border-[#F59E0B]/35 bg-[#FFFBEB] p-3.5 text-xs font-semibold text-[#92400E]">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#D97706]" />
             <span>{t.packDraftWarning}</span>
           </div>
         )}
 
         {errorMessage && (
-          <div className="rounded-xl border border-[#D9534F]/35 bg-[#D9534F]/10 px-4 py-3 text-xs text-[#D9534F]">
+          <div className="rounded-xl border border-[#FECACA] bg-[#FEF2F2] px-4 py-3 text-xs font-medium text-[#DC2626]">
             {errorMessage}
           </div>
         )}
@@ -835,38 +988,56 @@ export function Tab3PatientPack({
 
       {/* Rendered Bilingual Patient Pack (Draft or Signed Final) */}
       {patientPack && (
-        <div className="relative space-y-6">
+        <div className="relative space-y-5">
           {/* Section 1: Patient Identity, Encounter ID, Signature & QR Verification */}
-          <section className="clinical-surface rounded-2xl p-6">
-            <p className="mb-3 text-[11px] font-bold uppercase tracking-wide text-[#1677C8]">
-              {lang === 'ar'
-                ? '١. هوية المريض ورقم الزيارة وتوقيع الطبيب'
-                : '1. Patient Identity, Encounter ID & Clinician Signature'}
-            </p>
-            <div className="flex flex-col gap-6 md:flex-row md:items-center md:justify-between">
-              <div className="space-y-2 text-xs">
-                <div className="flex items-center gap-2">
-                  {isSignedFinal ? (
-                    <CheckCircle2 className="h-5 w-5 text-[#239B75]" />
-                  ) : (
-                    <AlertTriangle className="h-5 w-5 text-[#E5A23B]" />
-                  )}
-                  <span
-                    className={`text-sm font-bold ${
-                      isSignedFinal ? 'text-[#239B75]' : 'text-[#B87714]'
-                    }`}
-                  >
-                    {isSignedFinal
-                      ? lang === 'ar'
-                        ? 'مستند تعليمات مريض معتمد وموقع'
-                        : 'SIGNED & VERIFIED PATIENT INSTRUCTION PACK'
-                      : lang === 'ar'
-                        ? 'مسودة معاينة غير موقعة — للاستعراض السريري فقط'
-                        : 'UNVERIFIED DRAFT PREVIEW — NOT FOR PATIENT DISTRIBUTION'}
-                  </span>
-                </div>
+          <section className="clinical-surface overflow-hidden rounded-2xl">
+            <div className="clinical-card-header flex flex-wrap items-center justify-between gap-2 px-6 py-3">
+              <p className="text-xs font-bold text-[#0F766E]">
+                {lang === 'ar'
+                  ? '١. هوية المريض ورقم الزيارة وتوقيع الطبيب'
+                  : '1. Patient Identity, Encounter ID & Clinician Signature'}
+              </p>
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-0.5 text-[11px] font-bold ${
+                  isSignedFinal
+                    ? 'border-[#059669]/25 bg-[#ECFDF5] text-[#059669]'
+                    : 'border-[#F59E0B]/30 bg-[#FFFBEB] text-[#B45309]'
+                }`}
+              >
+                {isSignedFinal ? (
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                ) : (
+                  <AlertTriangle className="h-3.5 w-3.5" />
+                )}
+                <span>
+                  {isSignedFinal
+                    ? lang === 'ar'
+                      ? 'معتمد وموقع'
+                      : 'Verified & Signed'
+                    : lang === 'ar'
+                      ? 'مسودة غير موقعة'
+                      : 'Draft Preview'}
+                </span>
+              </span>
+            </div>
 
-                <p className="text-base font-bold text-[#183247]" dir="auto">
+            <div className="flex flex-col gap-6 p-6 md:flex-row md:items-center md:justify-between">
+              <div className="space-y-2 text-xs">
+                <p
+                  className={`text-sm font-bold ${
+                    isSignedFinal ? 'text-[#059669]' : 'text-[#B45309]'
+                  }`}
+                >
+                  {isSignedFinal
+                    ? lang === 'ar'
+                      ? 'مستند تعليمات مريض معتمد وموقع'
+                      : 'SIGNED & VERIFIED PATIENT INSTRUCTION PACK'
+                    : lang === 'ar'
+                      ? 'مسودة معاينة غير موقعة — للاستعراض السريري فقط'
+                      : 'UNVERIFIED DRAFT PREVIEW — NOT FOR PATIENT DISTRIBUTION'}
+                </p>
+
+                <p className="text-base font-bold text-[#0F2744]" dir="auto">
                   {intake.patientName || '—'} ·{' '}
                   <span className="font-mono tabular-nums" dir="ltr">
                     {intake.patientId || '—'}
@@ -874,7 +1045,7 @@ export function Tab3PatientPack({
                   {intake.patientEmail && (
                     <>
                       {' · '}
-                      <span className="font-mono text-xs font-medium text-[#1677C8]" dir="ltr">
+                      <span className="font-mono text-xs font-medium text-[#0F766E]" dir="ltr">
                         {intake.patientEmail}
                       </span>
                     </>
@@ -883,7 +1054,7 @@ export function Tab3PatientPack({
 
                 {signature?.signed ? (
                   <div
-                    className="space-y-0.5 font-mono tabular-nums text-[11px] text-[#183247]/75"
+                    className="space-y-0.5 font-mono tabular-nums text-[11px] text-[#475569]"
                     dir="ltr"
                   >
                     <p>
@@ -900,31 +1071,31 @@ export function Tab3PatientPack({
                     <p>Integrity Hash: {signature.integrityHash}</p>
                   </div>
                 ) : (
-                  <p className="text-[#B87714]">
+                  <p className="font-medium text-[#B45309]">
                     {lang === 'ar'
                       ? 'بانتظار التوقيع النهائي من الطبيب المعالج'
                       : 'Awaiting Attending Clinician signature'}
                   </p>
                 )}
 
-                <p className="text-[11px] text-[#183247]/65">{patientPack.provenanceGuardNote}</p>
+                <p className="text-[11px] text-[#64748B]">{patientPack.provenanceGuardNote}</p>
               </div>
 
               {/* QR Code Verification */}
-              <div className="flex items-center gap-4 rounded-xl border border-[#1677C8]/20 bg-white p-3 shrink-0">
+              <div className="flex items-center gap-4 rounded-xl border border-[#0F2744]/12 bg-[#F8FAFC] p-3.5 shrink-0">
                 {qrDataUrl ? (
                   <img
                     src={qrDataUrl}
                     alt={t.qrVerificationTitle}
-                    className="h-28 w-28 object-contain"
+                    className="h-24 w-24 rounded-md bg-white p-1 object-contain ring-1 ring-[#0F2744]/10"
                   />
                 ) : (
-                  <div className="flex h-28 w-28 items-center justify-center bg-[#EFF7FC]">
-                    <QrCode className="h-10 w-10 text-[#1677C8]" />
+                  <div className="flex h-24 w-24 items-center justify-center rounded-md bg-white ring-1 ring-[#0F2744]/10">
+                    <QrCode className="h-9 w-9 text-[#0D9488]" />
                   </div>
                 )}
-                <div className="max-w-[140px] text-[11px] text-[#183247]/75">
-                  <p className="font-bold text-[#183247]">{t.qrVerificationTitle}</p>
+                <div className="max-w-[140px] text-[11px] text-[#475569]">
+                  <p className="font-bold text-[#0F2744]">{t.qrVerificationTitle}</p>
                   <p className="mt-1">
                     {isSignedFinal
                       ? lang === 'ar'
@@ -940,13 +1111,50 @@ export function Tab3PatientPack({
           </section>
 
           {/* Sections 2–5: Bilingual Columns Matching Google Form Template */}
-          <section className="grid gap-6 lg:grid-cols-2">
+          <section className="grid gap-5 lg:grid-cols-2">
             <InstructionColumn
-              title="تعليمات المريض باللغة العربية"
+              title={
+                (patientPack.arabicDialect || arabicDialect) === 'egyptian_colloquial'
+                  ? 'تعليمات المريض بالعامية المصرية'
+                  : 'تعليمات المريض باللغة العربية الفصحى'
+              }
               dir="rtl"
               section={patientPack.arabic}
               diagnoses={diagnosisItems}
               signedTimestamp={signature?.signed ? signature.timestamp : undefined}
+              headerAction={
+                groqConfigured ||
+                geminiTtsConfigured ||
+                (typeof window !== 'undefined' && 'speechSynthesis' in window) ? (
+                  <button
+                    type="button"
+                    disabled={ttsLoading}
+                    onClick={() => void handlePlayArabicPackTts()}
+                    className="no-print inline-flex items-center gap-1.5 rounded-lg border border-[#0D9488]/30 bg-white px-3 py-1.5 text-xs font-semibold text-[#0F766E] transition-colors hover:bg-[#0D9488] hover:text-white disabled:opacity-55 cursor-pointer"
+                  >
+                    {ttsLoading ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : ttsPlaying ? (
+                      <VolumeX className="h-3.5 w-3.5" />
+                    ) : (
+                      <Volume2 className="h-3.5 w-3.5" />
+                    )}
+                    <span>
+                      {ttsLoading
+                        ? lang === 'ar'
+                          ? 'جاري التحضير...'
+                          : 'Preparing audio...'
+                        : ttsPlaying
+                          ? lang === 'ar'
+                            ? 'إيقاف الصوت'
+                            : 'Stop Audio'
+                          : lang === 'ar'
+                            ? 'استمع بالمصري'
+                            : 'Listen (EGY AR)'}
+                    </span>
+                  </button>
+                ) : null
+              }
               labels={{
                 section2Title: '٢. ملخص الحالة والتشخيصات',
                 condition: 'ملخص الحالة الطبية',
@@ -965,6 +1173,12 @@ export function Tab3PatientPack({
                 timestampLabel: 'توقيت التوقيع المعتمد',
               }}
             />
+
+            {ttsError && (
+              <div className="lg:col-span-2 rounded-xl border border-[#FECACA] bg-[#FEF2F2] px-4 py-2.5 text-xs font-medium text-[#DC2626]">
+                {ttsError}
+              </div>
+            )}
 
             <InstructionColumn
               title="Patient Instructions (English)"
@@ -996,4 +1210,3 @@ export function Tab3PatientPack({
     </div>
   );
 }
-

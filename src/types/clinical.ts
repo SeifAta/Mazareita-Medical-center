@@ -2,6 +2,8 @@ export type UiLanguage = 'ar' | 'en';
 
 export type ClinicianRole = 'attending' | 'resident' | 'privacy_officer';
 
+export type AiProviderPreference = 'groq' | 'gemini' | 'openai';
+
 export type ProvenanceStatus =
   | 'documented'
   | 'inferred'
@@ -37,6 +39,10 @@ export interface AttachmentSummary {
 
 export type ScribeRecordingMode = 'ambient_dialogue' | 'dictation';
 
+export type ScribeDialect = 'auto_eg_en' | 'ar_eg' | 'en';
+
+export type ScribeEngine = 'auto' | 'gemini' | 'groq';
+
 export type ScribeCriteriaPreset = 'standard_soap_meds_red_flags';
 
 export interface ScribeTranscriptSegment {
@@ -48,6 +54,8 @@ export interface ScribeTranscriptSegment {
 
 export interface ScribeMetadata {
   mode: ScribeRecordingMode;
+  dialect?: ScribeDialect;
+  engine?: ScribeEngine;
   criteriaPreset: ScribeCriteriaPreset;
   customCriteriaNotes: string;
   rawTranscript: string;
@@ -192,9 +200,13 @@ export interface AuditCheckResult {
   titleEn: string;
   status: AuditStatus;
   findings: string[];
+  findingsAr?: string[];
   supportingEvidence: string[];
+  supportingEvidenceAr?: string[];
   recommendedCorrection: string;
+  recommendedCorrectionAr?: string;
   clinicianActionRequired: string;
+  clinicianActionRequiredAr?: string;
   override?: {
     clinicianName: string;
     clinicianRole: ClinicianRole;
@@ -240,11 +252,14 @@ export interface BilingualInstructionSection {
   contactAndReferral: string;
 }
 
+export type ArabicPackDialect = 'egyptian_colloquial' | 'msa';
+
 export interface PatientInstructionPack {
   status: 'draft_unverified' | 'signed_final';
   generatedAt: string;
   documentVersion: number;
   encounterId: string;
+  arabicDialect?: ArabicPackDialect;
   arabic: BilingualInstructionSection;
   english: BilingualInstructionSection;
   qrVerificationPayload: string;

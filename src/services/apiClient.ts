@@ -1,4 +1,6 @@
 import type {
+  AiProviderPreference,
+  ArabicPackDialect,
   AuditCheckResult,
   AuditLogEntry,
   ClinicalIntakeData,
@@ -9,6 +11,8 @@ import type {
   PatientInstructionPack,
   PrivacyPolicyState,
   PubMedEvidenceBundle,
+  ScribeDialect,
+  ScribeEngine,
   ScribeRecordingMode,
   ScribeTranscriptSegment,
   StructuredClinicalRecord,
@@ -58,6 +62,8 @@ export async function fetchCapabilities(role: ClinicianRole, clinicianName: stri
     retentionMinutes: number;
     providers: {
       geminiConfigured: boolean;
+      geminiTranscribeConfigured: boolean;
+      geminiTtsConfigured: boolean;
       openaiConfigured: boolean;
       openFdaMcpConfigured: boolean;
       groqConfigured: boolean;
@@ -69,7 +75,7 @@ export async function analyzeClinicalIntakeApi(params: {
   encounterId: string;
   intake: ClinicalIntakeData;
   privacy: PrivacyPolicyState;
-  preferredProvider?: 'gemini' | 'openai';
+  preferredProvider?: AiProviderPreference;
   clinicianOverrideSpecialty?: string;
   role: ClinicianRole;
   clinicianName: string;
@@ -93,7 +99,7 @@ export async function analyzeClinicalIntakeApi(params: {
 
 export async function runClinicalAuditApi(params: {
   encounter: EncounterState;
-  preferredProvider?: 'gemini' | 'openai';
+  preferredProvider?: AiProviderPreference;
   role: ClinicianRole;
   clinicianName: string;
 }) {
@@ -166,7 +172,8 @@ export async function searchPubMedApi(params: {
 
 export async function signEncounterApi(params: {
   encounter: EncounterState;
-  preferredProvider?: 'gemini' | 'openai';
+  arabicDialect?: ArabicPackDialect;
+  preferredProvider?: AiProviderPreference;
   role: ClinicianRole;
   clinicianName: string;
 }) {
@@ -177,6 +184,7 @@ export async function signEncounterApi(params: {
     method: 'POST',
     body: {
       encounter: params.encounter,
+      arabicDialect: params.arabicDialect,
       preferredProvider: params.preferredProvider,
     },
     role: params.role,
@@ -186,7 +194,8 @@ export async function signEncounterApi(params: {
 
 export async function previewDraftPatientPackApi(params: {
   encounter: EncounterState;
-  preferredProvider?: 'gemini' | 'openai';
+  arabicDialect?: ArabicPackDialect;
+  preferredProvider?: AiProviderPreference;
   role: ClinicianRole;
   clinicianName: string;
 }) {
@@ -194,6 +203,7 @@ export async function previewDraftPatientPackApi(params: {
     method: 'POST',
     body: {
       encounter: params.encounter,
+      arabicDialect: params.arabicDialect,
       preferredProvider: params.preferredProvider,
     },
     role: params.role,
@@ -202,13 +212,17 @@ export async function previewDraftPatientPackApi(params: {
 }
 
 export async function generateSyntheticDemoApi(params: {
-  preferredProvider?: 'gemini' | 'openai';
+  preferredProvider?: AiProviderPreference;
+  dialect?: 'egyptian_ar' | 'mixed';
   role: ClinicianRole;
   clinicianName: string;
 }) {
   return apiRequest<{ intake: ClinicalIntakeData }>('/api/demo/synthetic', {
     method: 'POST',
-    body: { preferredProvider: params.preferredProvider },
+    body: {
+      preferredProvider: params.preferredProvider,
+      dialect: params.dialect,
+    },
     role: params.role,
     clinicianName: params.clinicianName,
   });
@@ -324,6 +338,8 @@ export async function transcribeScribeAudioApi(params: {
   audioBlob: Blob;
   filename: string;
   mode: ScribeRecordingMode;
+  dialect?: ScribeDialect;
+  engine?: ScribeEngine;
   encounterId: string;
   role: ClinicianRole;
   clinicianName: string;
@@ -331,6 +347,8 @@ export async function transcribeScribeAudioApi(params: {
   const formData = new FormData();
   formData.append('audio', params.audioBlob, params.filename);
   formData.append('mode', params.mode);
+  if (params.dialect) formData.append('dialect', params.dialect);
+  if (params.engine) formData.append('engine', params.engine);
   formData.append('encounterId', params.encounterId);
 
   const resp = await fetch('/api/scribe/transcribe', {
@@ -366,7 +384,7 @@ export async function structureScribeTranscriptApi(params: {
   customCriteriaNotes?: string;
   intake: ClinicalIntakeData;
   privacy: PrivacyPolicyState;
-  preferredProvider?: 'gemini' | 'openai';
+  preferredProvider?: AiProviderPreference;
   clinicianOverrideSpecialty?: string;
   role: ClinicianRole;
   clinicianName: string;
@@ -397,6 +415,72 @@ export async function structureScribeTranscriptApi(params: {
       privacy: params.privacy,
       preferredProvider: params.preferredProvider,
       clinicianOverrideSpecialty: params.clinicianOverrideSpecialty,
+    },
+    role: params.role,
+    clinicianName: params.clinicianName,
+  });
+}
+
+export async function interactEgyptianArabicApi(params: {
+  message: string;
+  encounter: EncounterState;
+  preferredProvider?: AiProviderPreference;
+  role: ClinicianRole;
+  clinicianName: string;
+}) {
+  return apiRequest<{
+    replyAr: string;
+    replyEn: string;
+    didUpdateChart: boolean;
+    updateSummaryAr: string;
+    updateSummaryEn: string;
+    intakePatch: {
+      patientName?: string;
+      patientId?: string;
+      patientEmail?: string;
+      ageOrDob?: string;
+      sex?: string;
+      encounterDate?: string;
+      clinicianName?: string;
+      chiefComplaint?: string;
+      vitalsText?: string;
+      allergiesText?: string;
+      medicationHistoryText?: string;
+      labResultsText?: string;
+      clinicalObservations?: string;
+      appendRawNote?: string;
+    };
+  }>('/api/clinical/egyptian-interact', {
+    method: 'POST',
+    body: {
+      message: params.message,
+      encounter: params.encounter,
+      preferredProvider: params.preferredProvider,
+    },
+    role: params.role,
+    clinicianName: params.clinicianName,
+  });
+}
+
+export async function synthesizeVoiceTtsApi(params: {
+  text: string;
+  styleHint?: string;
+  preferredProvider?: AiProviderPreference;
+  encounterId: string;
+  role: ClinicianRole;
+  clinicianName: string;
+}) {
+  return apiRequest<{
+    audioBase64: string;
+    mimeType: string;
+    fallbackBrowserSpeech?: boolean;
+  }>('/api/voice/tts', {
+    method: 'POST',
+    body: {
+      text: params.text,
+      styleHint: params.styleHint,
+      preferredProvider: params.preferredProvider,
+      encounterId: params.encounterId,
     },
     role: params.role,
     clinicianName: params.clinicianName,

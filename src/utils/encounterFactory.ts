@@ -26,6 +26,8 @@ export function createBlankIntake(): ClinicalIntakeData {
     attachments: [],
     scribe: {
       mode: 'ambient_dialogue',
+      dialect: 'ar_eg',
+      engine: 'groq',
       criteriaPreset: 'standard_soap_meds_red_flags',
       customCriteriaNotes: '',
       rawTranscript: '',

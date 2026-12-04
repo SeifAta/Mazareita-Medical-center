@@ -3,6 +3,10 @@ import type {
   PubMedCitation,
   PubMedEvidenceBundle,
 } from '../src/types/clinical.ts';
+import {
+  normalizeArabicDigitsToLatin,
+  resolveArabicDrugAlias,
+} from './egyptianDialect.ts';
 
 const OPENFDA_BASE = (process.env.OPENFDA_API_BASE || 'https://api.fda.gov').replace(/\/+$/, '');
 const OPENFDA_API_KEY = process.env.OPENFDA_API_KEY || '';
@@ -160,9 +164,22 @@ export async function lookupOpenFdaDrug(params: {
   serviceError?: string;
 }> {
   const retrievalDate = new Date().toISOString();
-  const cleanBrand = stripDosageTokens(sanitizeFdaTerm(params.brandOrTerm));
-  const cleanInn = stripDosageTokens(sanitizeFdaTerm(params.innCandidate || ''));
-  const usanAlias = cleanInn ? INN_TO_USAN_SYNONYMS[cleanInn.toLowerCase()] || '' : '';
+  const arabicAlias =
+    resolveArabicDrugAlias(params.brandOrTerm) ||
+    resolveArabicDrugAlias(params.innCandidate || '');
+
+  const normalizedBrandInput = normalizeArabicDigitsToLatin(params.brandOrTerm);
+  const normalizedInnInput = normalizeArabicDigitsToLatin(params.innCandidate || '');
+
+  const cleanBrand = stripDosageTokens(
+    sanitizeFdaTerm(arabicAlias?.brandLatin || normalizedBrandInput)
+  );
+  const cleanInn = stripDosageTokens(
+    sanitizeFdaTerm(arabicAlias?.inn || normalizedInnInput)
+  );
+  const usanAlias =
+    arabicAlias?.usan ||
+    (cleanInn ? INN_TO_USAN_SYNONYMS[cleanInn.toLowerCase()] || '' : '');
 
   if (!cleanBrand && !cleanInn) {
     return {

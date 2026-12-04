@@ -5,10 +5,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
 import type {
+  AiProviderPreference,
+  ArabicPackDialect,
   AuditCheckResult,
   ClinicianRole,
   EncounterSignature,
   EncounterState,
+  ScribeDialect,
+  ScribeEngine,
   ScribeRecordingMode,
 } from './src/types/clinical.ts';
 import { getAvailableProviders } from './server/aiProvider.ts';
@@ -18,6 +22,10 @@ import {
   generateSyntheticEncounter,
   runFourPillarAudit,
 } from './server/clinicalEngine.ts';
+import {
+  interactWithEgyptianArabic,
+  synthesizeEgyptianArabicSpeech,
+} from './server/egyptianAssistant.ts';
 import {
   lookupOpenFdaDrug,
   searchIcd10Registry,
@@ -30,7 +38,7 @@ import {
 import {
   MAX_SCRIBE_AUDIO_BYTES,
   structureScribeTranscript,
-  transcribeAudioWithGroq,
+  transcribeMedicalAudio,
 } from './server/scribeService.ts';
 import {
   appendAuditLog,
@@ -166,11 +174,21 @@ async function startServer(): Promise<void> {
         const mode: ScribeRecordingMode =
           modeRaw === 'dictation' ? 'dictation' : 'ambient_dialogue';
 
-        const result = await transcribeAudioWithGroq({
+        const dialectRaw = String(req.body?.dialect || 'auto_eg_en');
+        const dialect: ScribeDialect =
+          dialectRaw === 'ar_eg' || dialectRaw === 'en' ? dialectRaw : 'auto_eg_en';
+
+        const engineRaw = String(req.body?.engine || 'auto');
+        const engine: ScribeEngine =
+          engineRaw === 'gemini' || engineRaw === 'groq' ? engineRaw : 'auto';
+
+        const result = await transcribeMedicalAudio({
           audioBuffer: file.buffer,
           originalName: file.originalname || 'encounter.webm',
           mimeType: file.mimetype || 'audio/webm',
           mode,
+          dialect,
+          engine,
         });
 
         appendAuditLog(sessionId, {
@@ -178,13 +196,13 @@ async function startServer(): Promise<void> {
           actorLabel: actor.label,
           action: 'SCRIBE_TRANSCRIBE',
           encounterRef: String(req.body?.encounterId || 'active'),
-          detail: `Transcribed audio via ${result.modelUsed} (mode=${mode}, lang=${result.detectedLanguage}, duration=${result.durationSeconds}s). Audio buffer discarded.`,
+          detail: `Transcribed audio via ${result.modelUsed} (mode=${mode}, dialect=${dialect}, lang=${result.detectedLanguage}). Audio buffer discarded.`,
         });
 
         res.json(result);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Audio transcription failed.';
-        const status = /GROQ_API_KEY/i.test(msg) ? 503 : 500;
+        const status = /GROQ_API_KEY|GEMINI_API_KEY/i.test(msg) ? 503 : 500;
         res.status(status).json({ error: msg });
       }
     });
@@ -348,7 +366,7 @@ async function startServer(): Promise<void> {
       const actor = getActorInfo(req);
       const { encounter, preferredProvider } = req.body as {
         encounter?: EncounterState;
-        preferredProvider?: 'gemini' | 'openai';
+        preferredProvider?: AiProviderPreference;
       };
 
       if (!encounter || !encounter.structured) {
@@ -443,9 +461,14 @@ async function startServer(): Promise<void> {
         signature,
       };
 
+      const arabicDialectRaw = String(req.body?.arabicDialect || 'egyptian_colloquial');
+      const arabicDialect: ArabicPackDialect =
+        arabicDialectRaw === 'msa' ? 'msa' : 'egyptian_colloquial';
+
       const patientPack = await buildBilingualPatientPack({
         encounter: signedEncounter,
         isFinalSigned: true,
+        arabicDialect,
         preferredProvider,
       });
 
@@ -469,9 +492,10 @@ async function startServer(): Promise<void> {
     try {
       const sessionId = getSessionId(req);
       const actor = getActorInfo(req);
-      const { encounter, preferredProvider } = req.body as {
+      const { encounter, preferredProvider, arabicDialect: rawDialect } = req.body as {
         encounter?: EncounterState;
-        preferredProvider?: 'gemini' | 'openai';
+        preferredProvider?: AiProviderPreference;
+        arabicDialect?: ArabicPackDialect;
       };
 
       if (!encounter || !encounter.structured) {
@@ -479,9 +503,13 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      const arabicDialect: ArabicPackDialect =
+        rawDialect === 'msa' ? 'msa' : 'egyptian_colloquial';
+
       const patientPack = await buildBilingualPatientPack({
         encounter,
         isFinalSigned: false,
+        arabicDialect,
         preferredProvider,
       });
 
@@ -490,12 +518,87 @@ async function startServer(): Promise<void> {
         actorLabel: actor.label,
         action: 'PATIENT_PACK_DRAFT',
         encounterRef: encounter.encounterId,
-        detail: `Generated unverified draft preview v${encounter.documentVersion}.`,
+        detail: `Generated unverified draft preview v${encounter.documentVersion} (${arabicDialect}).`,
       });
 
       res.json({ patientPack });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Draft preview generation failed.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // Interactive Egyptian Arabic Clinical Assistant (query + chart update commands)
+  app.post('/api/clinical/egyptian-interact', async (req: Request, res: Response) => {
+    try {
+      const sessionId = getSessionId(req);
+      const actor = getActorInfo(req);
+      const { message, encounter, preferredProvider } = req.body as {
+        message?: string;
+        encounter?: EncounterState;
+        preferredProvider?: AiProviderPreference;
+      };
+
+      const cleanMsg = String(message || '').trim();
+      if (!cleanMsg) {
+        res.status(400).json({ error: 'Please enter or dictate a message in Egyptian Arabic or English.' });
+        return;
+      }
+      if (!encounter) {
+        res.status(400).json({ error: 'Encounter context is required.' });
+        return;
+      }
+
+      const result = await interactWithEgyptianArabic({
+        message: cleanMsg,
+        encounter,
+        preferredProvider,
+      });
+
+      appendAuditLog(sessionId, {
+        actorRole: actor.role,
+        actorLabel: actor.label,
+        action: result.didUpdateChart ? 'EGYPTIAN_COPILOT_UPDATE' : 'EGYPTIAN_COPILOT_QUERY',
+        encounterRef: encounter.encounterId || 'active',
+        detail: `Egyptian Arabic interaction completed (chartUpdated=${result.didUpdateChart}).`,
+      });
+
+      res.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Egyptian Arabic interaction failed.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // Egyptian Arabic Text-to-Speech (Gemini 3.8 Flash Lite TTS)
+  app.post('/api/voice/tts', async (req: Request, res: Response) => {
+    try {
+      const sessionId = getSessionId(req);
+      const actor = getActorInfo(req);
+      const text = String(req.body?.text || '').trim();
+      const styleHint = req.body?.styleHint ? String(req.body.styleHint) : undefined;
+      const preferredProvider = req.body?.preferredProvider as AiProviderPreference | undefined;
+      if (!text) {
+        res.status(400).json({ error: 'Text is required for voice synthesis.' });
+        return;
+      }
+
+      const audio = await synthesizeEgyptianArabicSpeech({
+        text,
+        styleHint,
+        preferredProvider,
+      });
+      appendAuditLog(sessionId, {
+        actorRole: actor.role,
+        actorLabel: actor.label,
+        action: 'EGYPTIAN_VOICE_TTS',
+        encounterRef: String(req.body?.encounterId || 'active'),
+        detail: `Generated Egyptian Arabic voice audio (${audio.fallbackBrowserSpeech ? 'browser_speech' : audio.mimeType}, chars=${text.length}).`,
+      });
+
+      res.json(audio);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Speech synthesis failed.';
       res.status(500).json({ error: msg });
     }
   });
@@ -567,14 +670,15 @@ async function startServer(): Promise<void> {
       const sessionId = getSessionId(req);
       const actor = getActorInfo(req);
       const preferredProvider = req.body?.preferredProvider;
-      const intake = await generateSyntheticEncounter(preferredProvider);
+      const dialect = req.body?.dialect === 'mixed' ? 'mixed' : 'egyptian_ar';
+      const intake = await generateSyntheticEncounter(preferredProvider, dialect);
 
       appendAuditLog(sessionId, {
         actorRole: actor.role,
         actorLabel: actor.label,
         action: 'SYNTHETIC_DEMO_GENERATED',
         encounterRef: 'synthetic_demo',
-        detail: 'Generated non-real synthetic encounter for evaluation.',
+        detail: `Generated non-real synthetic encounter (${dialect}) for evaluation.`,
       });
 
       res.json({ intake });

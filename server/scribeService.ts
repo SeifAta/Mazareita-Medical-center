@@ -1,15 +1,23 @@
 import type {
+  AiProviderPreference,
   ClinicalIntakeData,
   PrivacyPolicyState,
   PubMedEvidenceBundle,
+  ScribeDialect,
+  ScribeEngine,
   ScribeRecordingMode,
   ScribeTranscriptSegment,
   StructuredClinicalRecord,
 } from '../src/types/clinical.ts';
-import { generateStructuredJson, Type } from './aiProvider.ts';
+import { generateStructuredJson, getGeminiClient, Type } from './aiProvider.ts';
 import { analyzeClinicalEncounter } from './clinicalEngine.ts';
+import {
+  validateDialectRestorationOutput,
+  validateScribeTransformOutput,
+} from './clinicalValidation.ts';
+import { EGYPTIAN_CLINICAL_GLOSSARY_PROMPT } from './egyptianDialect.ts';
 
-export const MAX_SCRIBE_AUDIO_BYTES = 25 * 1024 * 1024; // 25 MB Groq Whisper v3 limit
+export const MAX_SCRIBE_AUDIO_BYTES = 25 * 1024 * 1024; // 25 MB upload limit
 
 const ALLOWED_AUDIO_EXTENSIONS = new Set([
   'webm',
@@ -24,7 +32,7 @@ const ALLOWED_AUDIO_EXTENSIONS = new Set([
   'flac',
 ]);
 
-export interface GroqTranscriptionResult {
+export interface ScribeTranscriptionResult {
   rawTranscript: string;
   detectedLanguage: string;
   durationSeconds: number;
@@ -141,16 +149,232 @@ export function validateAudioUpload(mimeType: string, originalName: string, size
   }
 }
 
+function normalizeAudioMimeForGemini(mimeType: string, filename: string): string {
+  const clean = (mimeType || '').toLowerCase().split(';')[0].trim();
+  if (clean === 'audio/m4a' || clean === 'audio/x-m4a' || clean === 'video/mp4') {
+    return 'audio/mp4';
+  }
+  if (clean === 'video/webm') return 'audio/webm';
+  if (clean === 'application/ogg') return 'audio/ogg';
+  if (clean.startsWith('audio/') && clean !== 'audio/octet-stream') {
+    return clean;
+  }
+  const ext = (filename.toLowerCase().match(/\.([a-z0-9]+)$/)?.[1] || '').toLowerCase();
+  if (ext === 'mp3' || ext === 'mpga' || ext === 'mpeg') return 'audio/mp3';
+  if (ext === 'wav') return 'audio/wav';
+  if (ext === 'm4a' || ext === 'mp4') return 'audio/mp4';
+  if (ext === 'ogg' || ext === 'oga') return 'audio/ogg';
+  if (ext === 'flac') return 'audio/flac';
+  return 'audio/webm';
+}
+
+function buildSegmentsFromTranscript(rawTranscript: string): ScribeTranscriptSegment[] {
+  const lines = rawTranscript
+    .split(/\n+/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const chunks =
+    lines.length > 1
+      ? lines
+      : rawTranscript
+          .split(/(?<=[.!؟\n])\s+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+
+  return chunks.map((text, idx) => ({
+    id: idx,
+    startSeconds: idx * 4,
+    endSeconds: (idx + 1) * 4,
+    text,
+  }));
+}
+
+export async function transcribeAudioWithGemini(params: {
+  audioBuffer: Buffer;
+  originalName: string;
+  mimeType: string;
+  mode: ScribeRecordingMode;
+  dialect?: ScribeDialect;
+}): Promise<ScribeTranscriptionResult> {
+  validateAudioUpload(params.mimeType, params.originalName, params.audioBuffer.length);
+  const ai = getGeminiClient();
+  const mimeType = normalizeAudioMimeForGemini(params.mimeType, params.originalName);
+  const base64Audio = params.audioBuffer.toString('base64');
+  const dialect = params.dialect || 'auto_eg_en';
+
+  const modeDirective =
+    params.mode === 'ambient_dialogue'
+      ? 'This is a doctor-patient clinical consultation. When speaker turns are clear, prefix lines with "الطبيب:" and "المريض:" (or "Doctor:" / "Patient:").'
+      : 'This is a clinician voice dictation.';
+
+  const dialectDirective =
+    dialect === 'ar_eg'
+      ? 'The speakers use Egyptian Arabic dialect (العامية المصرية). Transcribe verbatim in Egyptian Arabic script—preserve Egyptian colloquial clinical words (e.g., نهجان، دوخة، زغللة، حرقان، مغص، برشام، على الريق، تكسير في الجسم) and do NOT translate them into Modern Standard Arabic or English. Keep spoken English medical terms or medication names (like Concor, Panadol, Augmentin, Glucophage, mg, BP) accurate.'
+      : dialect === 'en'
+        ? 'Transcribe verbatim in English, preserving exact medical terminology, vital signs, and medication names/dosages.'
+        : 'Speakers may speak Egyptian Arabic dialect (العامية المصرية), English, or code-switch mid-sentence between Egyptian Arabic and English medical terms/medications (e.g., "عنده chest pain ونهجان بقاله يومين وبياخد Concor 5 mg الصبح"). Transcribe verbatim preserving Egyptian Arabic words in Arabic script and English clinical/drug terms accurately without translating.';
+
+  const promptText = `Transcribe this clinical audio accurately. ${modeDirective} ${dialectDirective} Output ONLY the verbatim transcript text with no commentary or markdown fences.`;
+
+  const response = await ai.models.generateContent({
+    model: 'gemini-3.5-transcribe',
+    contents: {
+      parts: [
+        {
+          inlineData: {
+            mimeType,
+            data: base64Audio,
+          },
+        },
+        { text: promptText },
+      ],
+    },
+  });
+
+  const rawTranscript = (response.text ?? '').trim();
+  if (!rawTranscript) {
+    throw new Error(
+      'No clear speech was detected in the recording. Check your microphone input and try again.'
+    );
+  }
+
+  const hasArabic = /[\u0600-\u06FF]/.test(rawTranscript);
+  const hasLatin = /[A-Za-z]{2,}/.test(rawTranscript);
+  const detectedLanguage =
+    dialect === 'en'
+      ? 'en'
+      : hasArabic && hasLatin
+        ? 'ar-EG + en'
+        : hasArabic
+          ? 'ar-EG'
+          : 'en';
+
+  return {
+    rawTranscript,
+    detectedLanguage,
+    durationSeconds: 0,
+    segments: buildSegmentsFromTranscript(rawTranscript),
+    modelUsed: 'gemini-3.5-transcribe',
+    transcribedAt: new Date().toISOString(),
+  };
+}
+
+async function restoreEgyptianDialectTranscript(params: {
+  rawTranscript: string;
+  segments: ScribeTranscriptSegment[];
+  dialect: ScribeDialect;
+  mode: ScribeRecordingMode;
+}): Promise<{
+  rawTranscript: string;
+  segments: ScribeTranscriptSegment[];
+  restored: boolean;
+}> {
+  const hasArabic = /[\u0600-\u06FF]/.test(params.rawTranscript);
+  if (!hasArabic || params.dialect === 'en') {
+    return {
+      rawTranscript: params.rawTranscript,
+      segments: params.segments,
+      restored: false,
+    };
+  }
+
+  try {
+    const modeNote =
+      params.mode === 'ambient_dialogue'
+        ? 'Ambient doctor-patient dialogue (preserve speaker cues if present).'
+        : 'Clinician dictation.';
+
+    const mixedRule =
+      params.dialect === 'auto_eg_en'
+        ? 'Keep any English words, phrases, or medical terms 100% unchanged in English; ONLY restore Arabic segments/clauses from MSA into natural spoken Egyptian Arabic.'
+        : 'Restore the Arabic phrasing from Modern Standard Arabic (الفصحى) into natural spoken Egyptian Arabic (العامية المصرية), while keeping any spoken English medical/drug names intact.';
+
+    const resp = await generateStructuredJson<{
+      egyptianTranscript: string;
+      segmentTexts: string[];
+    }>({
+      systemInstruction: `You are a strict verbatim Egyptian Arabic (العامية المصرية) speech-to-text dialect restorer for clinical audio.
+Whisper ASR frequently converts spoken Egyptian Arabic audio into formal Modern Standard Arabic (الفصحى). Your ONLY job is to convert MSA wording/grammar back into authentic spoken Egyptian Arabic as spoken in Cairo clinics—WITHOUT changing, summarizing, adding, or omitting a single clinical fact.
+
+${modeNote}
+${mixedRule}
+
+STRICT CONVERSION RULES:
+1. Convert formal MSA words/grammar into natural spoken Egyptian Arabic:
+   - أشعر بـ / أعاني من -> حاسس بـ / عندي / باشتكي من
+   - منذ يومين / منذ فترة -> بقالي يومين / بقاله يومين / بقالي فترة
+   - لا أستطيع / لا يمكنني -> مش قادر / مش عارف
+   - لا يوجد / ليس لدي -> مفيش / معنديش
+   - أتناول / يأخذ -> باخد / بياخد
+   - ألم / صداع / دوار / غثيان / سعال / ضيق في التنفس / ارتفاع في درجة الحرارة -> وجع / صداع / دوخة / غممان نفس / كحة / نهجان أو كتمة نفس / سخونية
+   - بعد تناول الطعام / على معدة فارغة -> بعد الأكل / على الريق
+   - هذا / هذه / ذلك / ماذا / لماذا / كيف / نعم / الآن -> ده / دي / كده / إيه / ليه / إزاي / أيوة / دلوقتي
+   - أريد / أحتاج -> عايز / محتاج
+2. ZERO FABRICATION & ZERO OMISSION: Preserve EVERY symptom, duration, vital sign, lab number, medication brand/generic name, dose, frequency, allergy, and negation exactly.
+3. Preserve segmentTexts with the EXACT same array length as input segments (${params.segments.length} items). If input segments is empty, return [].`,
+      prompt: JSON.stringify({
+        whisperTranscript: params.rawTranscript,
+        segments: params.segments.map((s) => s.text),
+      }),
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          egyptianTranscript: { type: Type.STRING },
+          segmentTexts: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+          },
+        },
+        required: ['egyptianTranscript', 'segmentTexts'],
+      },
+      preferredProvider: 'gemini',
+      validateOutput: (data) => validateDialectRestorationOutput(data, params.rawTranscript),
+    });
+
+    const restoredText = (resp.data?.egyptianTranscript || '').trim();
+    if (!restoredText) {
+      return {
+        rawTranscript: params.rawTranscript,
+        segments: params.segments,
+        restored: false,
+      };
+    }
+
+    const restoredSegments =
+      Array.isArray(resp.data.segmentTexts) &&
+      resp.data.segmentTexts.length === params.segments.length
+        ? params.segments.map((seg, i) => ({
+            ...seg,
+            text: (resp.data.segmentTexts[i] || seg.text).trim(),
+          }))
+        : params.segments;
+
+    return {
+      rawTranscript: restoredText,
+      segments: restoredSegments,
+      restored: true,
+    };
+  } catch {
+    return {
+      rawTranscript: params.rawTranscript,
+      segments: params.segments,
+      restored: false,
+    };
+  }
+}
+
 export async function transcribeAudioWithGroq(params: {
   audioBuffer: Buffer;
   originalName: string;
   mimeType: string;
   mode: ScribeRecordingMode;
-}): Promise<GroqTranscriptionResult> {
+  dialect?: ScribeDialect;
+}): Promise<ScribeTranscriptionResult> {
   const apiKey = process.env.GROQ_API_KEY?.trim();
   if (!apiKey) {
     throw new Error(
-      'GROQ_API_KEY is not configured in Settings > Secrets. Add your Groq API key to enable Whisper Large v3 medical transcription.'
+      'GROQ_API_KEY is not configured in Settings > Secrets. Switch Scribe engine to Auto/Gemini or add your Groq API key.'
     );
   }
 
@@ -159,12 +383,17 @@ export async function transcribeAudioWithGroq(params: {
   const model = process.env.GROQ_WHISPER_MODEL?.trim() || 'whisper-large-v3';
   const filename = sanitizeAudioFilename(params.originalName, params.mimeType);
   const cleanMime = (params.mimeType || 'audio/webm').split(';')[0].trim() || 'audio/webm';
+  const dialect = params.dialect || 'auto_eg_en';
 
-  // Concise bilingual clinical prompt (zero PII) to sharpen medical spelling in Arabic/English/mixed audio
+  // Pure spoken dialect context prompt (<= 224 tokens) so Whisper decoder avoids MSA framing
   const promptHint =
-    params.mode === 'ambient_dialogue'
-      ? 'Clinical doctor-patient consultation in Arabic, English, or mixed medical terminology: SOAP note, symptoms, medications, mg, bid, tid, hypertension, diabetes, نبض, ضغط الدم, حساسية, جرعة.'
-      : 'Physician clinical dictation in Arabic, English, or mixed medical terminology: Subjective, Objective, Assessment, Plan, vital signs, medications, mg, allergies, red flags, المتابعة, الجرعة.';
+    dialect === 'en'
+      ? 'Clinical consultation or dictation in English. Keep exact vitals, labs, medications (Concor, Panadol, Augmentin, Glucophage, Ventolin), and dosages.'
+      : dialect === 'ar_eg'
+        ? params.mode === 'ambient_dialogue'
+          ? 'أهلاً يا دكتور، حاسس بنهجان ودوخة بقالهم يومين ومش قادر آخد نفسي، فيه وجع في صدري وزغللة وتكسير في جسمي، باخد برشام كونكور ٥ الصبح وبنادول وأوجمنتين، ومفيش حساسية معروفة.'
+          : 'المريض عنده نهجان ودوخة بقالهم يومين، بياخد كونكور ٥ الصبح وجلوكوفاج بعد الأكل، مفيش حساسية معروفة، لو حصل وجع في الصدر يطلع على الطوارئ فوراً.'
+        : 'إزيك يا دكتور، حاسس بـ chest pain ونهجان بقالهم يومين، باخد Concor 5 mg الصبح وبنادول عند اللزوم، مفيش حساسية معروفة، المتابعة بعد أسبوع.';
 
   const form = new FormData();
   const blob = new Blob([new Uint8Array(params.audioBuffer)], { type: cleanMime });
@@ -173,7 +402,11 @@ export async function transcribeAudioWithGroq(params: {
   form.append('response_format', 'verbose_json');
   form.append('temperature', '0');
   form.append('prompt', promptHint);
-  // Intentionally omit `language` so Groq Whisper Large v3 auto-detects Arabic, English, or mixed speech
+  if (dialect === 'ar_eg') {
+    form.append('language', 'ar');
+  } else if (dialect === 'en') {
+    form.append('language', 'en');
+  }
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 90000);
@@ -215,14 +448,14 @@ export async function transcribeAudioWithGroq(params: {
       }>;
     };
 
-    const rawTranscript = (payload.text || '').trim();
-    if (!rawTranscript) {
+    const initialTranscript = (payload.text || '').trim();
+    if (!initialTranscript) {
       throw new Error(
         'No clear speech was detected in the recording. Check your microphone input and try again.'
       );
     }
 
-    const segments: ScribeTranscriptSegment[] = Array.isArray(payload.segments)
+    const initialSegments: ScribeTranscriptSegment[] = Array.isArray(payload.segments)
       ? payload.segments
           .map((seg, idx) => ({
             id: typeof seg.id === 'number' ? seg.id : idx,
@@ -233,23 +466,79 @@ export async function transcribeAudioWithGroq(params: {
           .filter((seg) => seg.text.length > 0)
       : [];
 
-    const lastEnd = segments.length > 0 ? segments[segments.length - 1].endSeconds : 0;
+    const lastEnd =
+      initialSegments.length > 0 ? initialSegments[initialSegments.length - 1].endSeconds : 0;
     const durationSeconds =
       typeof payload.duration === 'number' && payload.duration > 0
         ? Number(payload.duration.toFixed(1))
         : lastEnd;
 
+    const dialectResult = await restoreEgyptianDialectTranscript({
+      rawTranscript: initialTranscript,
+      segments: initialSegments,
+      dialect,
+      mode: params.mode,
+    });
+
+    const rawLang = (payload.language || 'auto').trim();
+    const detectedLanguage =
+      rawLang === 'arabic' || rawLang === 'ar'
+        ? dialect === 'ar_eg' || dialectResult.restored
+          ? 'ar-EG'
+          : 'ar-EG / ar'
+        : rawLang;
+
     return {
-      rawTranscript,
-      detectedLanguage: (payload.language || 'auto').trim(),
+      rawTranscript: dialectResult.rawTranscript,
+      detectedLanguage,
       durationSeconds,
-      segments,
-      modelUsed: model,
+      segments: dialectResult.segments,
+      modelUsed: dialectResult.restored ? `${model} + EGY-dialect` : model,
       transcribedAt: new Date().toISOString(),
     };
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function transcribeMedicalAudio(params: {
+  audioBuffer: Buffer;
+  originalName: string;
+  mimeType: string;
+  mode: ScribeRecordingMode;
+  dialect?: ScribeDialect;
+  engine?: ScribeEngine;
+}): Promise<ScribeTranscriptionResult> {
+  const engine = params.engine || 'auto';
+  const hasGemini = Boolean(process.env.GEMINI_API_KEY?.trim());
+  const hasGroq = Boolean(process.env.GROQ_API_KEY?.trim());
+
+  if (engine === 'groq') {
+    return transcribeAudioWithGroq(params);
+  }
+  if (engine === 'gemini') {
+    try {
+      return await transcribeAudioWithGemini(params);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (hasGroq && /403|CONSUMER_SUSPENDED|PERMISSION_DENIED|suspended/i.test(msg)) {
+        return transcribeAudioWithGroq(params);
+      }
+      throw err;
+    }
+  }
+
+  // Auto mode: prefer Groq Whisper Large v3 when configured (avoids suspended Gemini projects)
+  if (hasGroq) {
+    return transcribeAudioWithGroq(params);
+  }
+  if (hasGemini) {
+    return transcribeAudioWithGemini(params);
+  }
+
+  throw new Error(
+    'No transcription provider is configured. Set GROQ_API_KEY or GEMINI_API_KEY in Settings > Secrets.'
+  );
 }
 
 export const DEFAULT_SCRIBE_CRITERIA_RUBRIC = `Standard SOAP with Medications & Red Flags:
@@ -283,7 +572,7 @@ export async function structureScribeTranscript(params: {
   customCriteriaNotes?: string;
   intake: ClinicalIntakeData;
   privacy: PrivacyPolicyState;
-  preferredProvider?: 'gemini' | 'openai';
+  preferredProvider?: AiProviderPreference;
   clinicianOverrideSpecialty?: string;
 }): Promise<ScribeStructuredTransformation> {
   const transcript = params.rawTranscript.trim();
@@ -312,8 +601,10 @@ export async function structureScribeTranscript(params: {
     .filter(Boolean)
     .join('\n');
 
-  const systemInstruction = `You are a senior medical scribe and clinical documentation specialist.
+  const systemInstruction = `You are a senior medical scribe and clinical documentation specialist fluent in Egyptian Arabic dialect (العامية المصرية), MSA, and English clinical prose.
 Transform the raw clinical audio transcript into a clean, accurate structured note strictly following the Standard SOAP with Medications & Red Flags criteria.
+
+${EGYPTIAN_CLINICAL_GLOSSARY_PROMPT}
 
 MODE CONTEXT:
 ${modeContext}
@@ -325,9 +616,9 @@ ${criteriaNotes ? `\nADDITIONAL CLINICIAN CRITERIA:\n${criteriaNotes}` : ''}
 STRICT ANTI-FABRICATION RULES:
 - NEVER fabricate vital signs, physical exam findings, lab values, allergies, or medication doses not explicitly spoken in the transcript or existing intake context.
 - If physical exam or vital signs were not spoken, set vitalsText/clinicalObservations to empty string "" and state in objective: "Not performed / not spoken during encounter (optional)."
-- Keep medication names faithful to the spoken transcript (preserving brand or INN generic names + spoken dose/frequency) in medicationHistoryText so downstream OpenFDA verification can match them accurately.
+- Keep medication names faithful to the spoken transcript, normalizing Egyptian Arabic brand names alongside Latin names (e.g. "كونكور ٥ ملجم الصبح (Concor 5 mg daily)" or "بنادول قرصين عند اللزوم (Panadol 2 tabs PRN)") in medicationHistoryText so downstream OpenFDA verification can match them accurately.
 - Populate redFlags with concise, actionable warning signs relevant to the encounter (marking whether explicitly stated in encounter or standard urgent return precaution).
-- Preserve bilingual clinical accuracy (write clinical SOAP cleanly in clear medical English while preserving important Arabic terms/quotes where helpful).`;
+- Preserve bilingual clinical accuracy (write clinical SOAP cleanly in clear medical English while preserving important Egyptian Arabic patient quotes/terms where helpful).`;
 
   const prompt = `${safeIntakeContext ? `Existing Intake Context:\n${safeIntakeContext}\n\n` : ''}Raw Encounter Transcript:\n"""\n${safeTranscript}\n"""`;
 
@@ -336,6 +627,7 @@ STRICT ANTI-FABRICATION RULES:
     prompt,
     responseSchema: SCRIBE_TRANSFORM_SCHEMA,
     preferredProvider: params.preferredProvider,
+    validateOutput: (data) => validateScribeTransformOutput(data, transcript, params.intake),
   });
 
   const t = transformResp.data;

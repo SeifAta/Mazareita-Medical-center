@@ -5,22 +5,28 @@
   --font-latin: "Plus Jakarta Sans", "IBM Plex Sans Arabic", system-ui, sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
 
-  --color-clinical-primary: #1677C8;
-  --color-clinical-secondary: #56B4E9;
-  --color-clinical-bg: #EFF7FC;
+  --color-clinical-navy: #0F2744;
+  --color-clinical-navy-soft: #1E3A5F;
+  --color-clinical-primary: #0D9488;
+  --color-clinical-primary-hover: #0F766E;
+  --color-clinical-secondary: #14B8A6;
+  --color-clinical-bg: #F4F7FA;
   --color-clinical-surface: #FFFFFF;
-  --color-clinical-ink: #183247;
-  --color-clinical-success: #239B75;
-  --color-clinical-warning: #E5A23B;
-  --color-clinical-critical: #D9534F;
+  --color-clinical-ink: #0F2744;
+  --color-clinical-muted: #52657D;
+  --color-clinical-success: #059669;
+  --color-clinical-warning: #B45309;
+  --color-clinical-critical: #DC2626;
 }
 
 @layer base {
   html {
     font-family: var(--font-sans);
-    color: #183247;
-    background-color: #EFF7FC;
+    color: #0F2744;
+    background-color: #F4F7FA;
     scroll-behavior: smooth;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
   }
 
   html[dir="ltr"] {
@@ -39,22 +45,50 @@
 
 .clinical-canvas {
   background:
-    radial-gradient(1200px 520px at 88% -8%, rgba(86, 180, 233, 0.16), transparent 60%),
-    radial-gradient(900px 440px at 10% 10%, rgba(22, 119, 200, 0.08), transparent 55%),
-    #EFF7FC;
+    radial-gradient(1000px 360px at 85% -4%, rgba(13, 148, 136, 0.045), transparent 60%),
+    radial-gradient(840px 320px at 8% 2%, rgba(15, 39, 68, 0.035), transparent 55%),
+    #F4F7FA;
 }
 
 .clinical-surface {
-  background: rgba(255, 255, 255, 0.92);
-  backdrop-filter: blur(10px);
-  border: 1px solid rgba(22, 119, 200, 0.14);
-  box-shadow: 0 8px 28px -12px rgba(24, 50, 71, 0.08);
+  background: #FFFFFF;
+  border: 1px solid rgba(15, 39, 68, 0.09);
+  box-shadow:
+    0 1px 2px rgba(15, 39, 68, 0.03),
+    0 8px 24px -12px rgba(15, 39, 68, 0.075);
+  transition:
+    border-color 160ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 160ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 .clinical-surface-subtle {
-  background: rgba(255, 255, 255, 0.68);
-  backdrop-filter: blur(8px);
-  border: 1px solid rgba(22, 119, 200, 0.12);
+  background: #F8FAFC;
+  border: 1px solid rgba(15, 39, 68, 0.08);
+}
+
+.clinical-card-header {
+  background: #F8FAFC;
+  border-bottom: 1px solid rgba(15, 39, 68, 0.08);
+}
+
+.clinical-input {
+  border: 1px solid rgba(15, 39, 68, 0.14);
+  background-color: #FFFFFF;
+  color: #0F2744;
+  transition:
+    border-color 140ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 140ms cubic-bezier(0.16, 1, 0.3, 1),
+    background-color 140ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.clinical-input:hover:not(:disabled) {
+  border-color: rgba(15, 39, 68, 0.26);
+}
+
+.clinical-input:focus {
+  outline: none;
+  border-color: #0D9488;
+  box-shadow: 0 0 0 3px rgba(13, 148, 136, 0.12);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -74,7 +108,7 @@
 
   body {
     background: #FFFFFF !important;
-    color: #183247 !important;
+    color: #0F2744 !important;
   }
 
   .no-print {

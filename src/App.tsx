@@ -26,6 +26,8 @@ import {
   transcribeScribeAudioApi,
 } from './services/apiClient.ts';
 import type {
+  AiProviderPreference,
+  ArabicPackDialect,
   AuditId,
   ClinicalIntakeData,
   ClinicianRole,
@@ -52,9 +54,10 @@ export default function App() {
   const [lang, setLang] = useState<UiLanguage>('en');
   const [activeTab, setActiveTab] = useState<ActiveTab>('intake');
   const [role, setRole] = useState<ClinicianRole>('attending');
-  const [preferredProvider, setPreferredProvider] = useState<'gemini' | 'openai'>('gemini');
-  const [openaiConfigured, setOpenaiConfigured] = useState(false);
-  const [groqConfigured, setGroqConfigured] = useState(false);
+  const preferredProvider: AiProviderPreference = 'gemini';
+  const [geminiTtsConfigured, setGeminiTtsConfigured] = useState(false);
+  const [groqConfigured, setGroqConfigured] = useState(true);
+  const [arabicDialect, setArabicDialect] = useState<ArabicPackDialect>('egyptian_colloquial');
 
   const [encounter, setEncounter] = useState<EncounterState>(() => createBlankEncounter());
   const [privacyModalOpen, setPrivacyModalOpen] = useState(false);
@@ -94,7 +97,7 @@ export default function App() {
   useEffect(() => {
     fetchCapabilities(role, encounter.intake.clinicianName)
       .then((cap) => {
-        setOpenaiConfigured(Boolean(cap.providers.openaiConfigured));
+        setGeminiTtsConfigured(Boolean(cap.providers.geminiTtsConfigured));
         setGroqConfigured(Boolean(cap.providers.groqConfigured));
       })
       .catch(() => {
@@ -151,6 +154,38 @@ export default function App() {
     });
   };
 
+  const handleApplyEgyptianPatch = (
+    patch: Partial<ClinicalIntakeData>,
+    appendRawNote?: string
+  ) => {
+    setEncounter((prev) => {
+      const identityChanged =
+        (patch.patientName !== undefined &&
+          patch.patientName !== prev.intake.patientName) ||
+        (patch.patientId !== undefined && patch.patientId !== prev.intake.patientId);
+
+      const base = invalidateSignatureOnMutation(
+        prev,
+        'Chart updated via Egyptian Arabic voice/text copilot.'
+      );
+      const nextRawNotes = appendRawNote
+        ? [(base.intake.rawNotes || '').trim(), appendRawNote.trim()].filter(Boolean).join('\n')
+        : base.intake.rawNotes || '';
+
+      return {
+        ...base,
+        intake: {
+          ...base.intake,
+          ...patch,
+          rawNotes: nextRawNotes,
+        },
+        identityLock: identityChanged
+          ? { locked: false, confirmedName: '', confirmedId: '' }
+          : base.identityLock,
+      };
+    });
+  };
+
   const handleAnalyze = async (noteKeySnapshot?: string) => {
     const current = encounterRef.current;
     setIntakeError('');
@@ -197,22 +232,22 @@ export default function App() {
         intake: {
           ...encounterRef.current.intake,
           chiefComplaint:
-            encounterRef.current.intake.chiefComplaint.trim() ||
+            (encounterRef.current.intake.chiefComplaint || '').trim() ||
             pickExtracted(['chief_complaint']),
           vitalsText:
-            encounterRef.current.intake.vitalsText.trim() ||
+            (encounterRef.current.intake.vitalsText || '').trim() ||
             pickExtracted(['vital_signs', 'vitals']),
           allergiesText:
-            encounterRef.current.intake.allergiesText.trim() ||
+            (encounterRef.current.intake.allergiesText || '').trim() ||
             pickExtracted(['allergies']),
           labResultsText:
-            encounterRef.current.intake.labResultsText.trim() ||
+            (encounterRef.current.intake.labResultsText || '').trim() ||
             pickExtracted(['investigations', 'labs']),
           clinicalObservations:
-            encounterRef.current.intake.clinicalObservations.trim() ||
+            (encounterRef.current.intake.clinicalObservations || '').trim() ||
             pickExtracted(['physical_exam']),
           medicationHistoryText:
-            encounterRef.current.intake.medicationHistoryText.trim() ||
+            (encounterRef.current.intake.medicationHistoryText || '').trim() ||
             medsSummary ||
             pickExtracted(['medications', 'medication_orders']),
         },
@@ -267,6 +302,8 @@ export default function App() {
     setEncounter((prev) => {
       const currentScribe: ScribeMetadata = prev.intake.scribe || {
         mode: 'ambient_dialogue',
+        dialect: 'ar_eg',
+        engine: 'groq',
         criteriaPreset: 'standard_soap_meds_red_flags',
         customCriteriaNotes: '',
         rawTranscript: '',
@@ -293,6 +330,8 @@ export default function App() {
     const activeScribe: ScribeMetadata = {
       ...(current.intake.scribe || {
         mode: 'ambient_dialogue',
+        dialect: 'ar_eg',
+        engine: 'groq',
         criteriaPreset: 'standard_soap_meds_red_flags',
         customCriteriaNotes: '',
         rawTranscript: '',
@@ -334,18 +373,18 @@ export default function App() {
         intake: {
           ...encounterRef.current.intake,
           chiefComplaint:
-            encounterRef.current.intake.chiefComplaint.trim() || res.chiefComplaint,
-          vitalsText: encounterRef.current.intake.vitalsText.trim() || res.vitalsText,
+            (encounterRef.current.intake.chiefComplaint || '').trim() || res.chiefComplaint,
+          vitalsText: (encounterRef.current.intake.vitalsText || '').trim() || res.vitalsText,
           clinicalObservations:
-            encounterRef.current.intake.clinicalObservations.trim() ||
+            (encounterRef.current.intake.clinicalObservations || '').trim() ||
             res.clinicalObservations,
           labResultsText:
-            encounterRef.current.intake.labResultsText.trim() || res.labResultsText,
+            (encounterRef.current.intake.labResultsText || '').trim() || res.labResultsText,
           medicationHistoryText:
-            encounterRef.current.intake.medicationHistoryText.trim() ||
+            (encounterRef.current.intake.medicationHistoryText || '').trim() ||
             res.medicationHistoryText,
           allergiesText:
-            encounterRef.current.intake.allergiesText.trim() || res.allergiesText,
+            (encounterRef.current.intake.allergiesText || '').trim() || res.allergiesText,
           rawNotes: res.formattedSoapNote,
           scribe: {
             ...activeScribe,
@@ -380,6 +419,8 @@ export default function App() {
   const handleTranscribeAndStructure = async (audioBlob: Blob, filename: string) => {
     const current = encounterRef.current;
     const mode = current.intake.scribe?.mode || 'ambient_dialogue';
+    const dialect = current.intake.scribe?.dialect || 'ar_eg';
+    const engine = current.intake.scribe?.engine || 'groq';
 
     setScribeError('');
     setIntakeError('');
@@ -390,6 +431,8 @@ export default function App() {
         audioBlob,
         filename,
         mode,
+        dialect,
+        engine,
         encounterId: current.encounterId,
         role,
         clinicianName: current.intake.clinicianName,
@@ -410,7 +453,7 @@ export default function App() {
     } catch (err) {
       setTranscribingScribe(false);
       setScribeError(
-        err instanceof Error ? err.message : 'Audio transcription via Groq Whisper failed.'
+        err instanceof Error ? err.message : 'Audio transcription failed.'
       );
     }
   };
@@ -421,6 +464,7 @@ export default function App() {
     try {
       const res = await generateSyntheticDemoApi({
         preferredProvider,
+        dialect: 'egyptian_ar',
         role,
         clinicianName: encounter.intake.clinicianName,
       });
@@ -428,7 +472,18 @@ export default function App() {
       setEncounter({
         ...blank,
         isSyntheticDemo: true,
-        intake: res.intake,
+        intake: {
+          ...blank.intake,
+          ...res.intake,
+          soapInput: {
+            ...blank.intake.soapInput!,
+            ...(res.intake?.soapInput || {}),
+          },
+          scribe: {
+            ...blank.intake.scribe!,
+            ...(res.intake?.scribe || {}),
+          },
+        },
       });
     } catch (err) {
       setIntakeError(
@@ -720,10 +775,10 @@ export default function App() {
   const handleLockIdentity = (confirmedName: string, confirmedId: string) => {
     const nextLock = {
       locked: true,
-      confirmedName: confirmedName.trim(),
-      confirmedId: confirmedId.trim(),
+      confirmedName: (confirmedName || '').trim(),
+      confirmedId: (confirmedId || '').trim(),
       lockedAt: new Date().toISOString(),
-      lockedBy: encounter.intake.clinicianName.trim() || 'Clinician',
+      lockedBy: (encounter.intake.clinicianName || '').trim() || 'Clinician',
     };
 
     const nextEncounter: EncounterState = {
@@ -800,6 +855,7 @@ export default function App() {
     try {
       const res = await signEncounterApi({
         encounter,
+        arabicDialect,
         preferredProvider,
         role,
         clinicianName: encounter.intake.clinicianName,
@@ -862,21 +918,33 @@ export default function App() {
     }
   };
 
-  const handleGenerateDraftPreview = async () => {
+  const handleGenerateDraftPreview = async (dialectOverride?: ArabicPackDialect) => {
     setPackError('');
     setGeneratingDraft(true);
     try {
       const res = await previewDraftPatientPackApi({
-        encounter,
+        encounter: encounterRef.current,
+        arabicDialect: dialectOverride || arabicDialect,
         preferredProvider,
         role,
-        clinicianName: encounter.intake.clinicianName,
+        clinicianName: encounterRef.current.intake.clinicianName,
       });
       setEncounter((prev) => ({ ...prev, patientPack: res.patientPack }));
     } catch (err) {
       setPackError(err instanceof Error ? err.message : 'Draft generation failed.');
     } finally {
       setGeneratingDraft(false);
+    }
+  };
+
+  const handleChangeArabicDialect = (nextDialect: ArabicPackDialect) => {
+    setArabicDialect(nextDialect);
+    if (
+      encounterRef.current.structured &&
+      encounterRef.current.patientPack &&
+      !encounterRef.current.signature?.signed
+    ) {
+      void handleGenerateDraftPreview(nextDialect);
     }
   };
 
@@ -894,16 +962,13 @@ export default function App() {
         onToggleLanguage={() => setLang((l) => (l === 'ar' ? 'en' : 'ar'))}
         role={role}
         onChangeRole={setRole}
-        preferredProvider={preferredProvider}
-        onChangeProvider={setPreferredProvider}
-        openaiConfigured={openaiConfigured}
         onOpenPrivacyModal={() => setPrivacyModalOpen(true)}
         encounterId={encounter.encounterId}
         documentVersion={encounter.documentVersion}
         isSigned={Boolean(encounter.signature?.signed)}
       />
 
-      <main className="mx-auto w-full max-w-[1380px] flex-1 px-6 py-7">
+      <main className="mx-auto w-full max-w-[1400px] flex-1 px-6 py-5">
         <AnimatePresence mode="wait">
           <motion.div
             key={activeTab}
@@ -915,17 +980,20 @@ export default function App() {
             {activeTab === 'intake' && (
               <Tab1Intake
                 lang={lang}
+                role={role}
+                preferredProvider={preferredProvider}
                 encounter={encounter}
                 analyzing={analyzing}
                 transcribingScribe={transcribingScribe}
                 structuringScribe={structuringScribe}
-                groqConfigured={groqConfigured}
+                transcribeConfigured={groqConfigured}
                 scribeError={scribeError}
                 generatingDemo={generatingDemo}
                 autoExtract={autoExtract}
                 onToggleAutoExtract={setAutoExtract}
                 errorMessage={intakeError}
                 onUpdateIntake={handleUpdateIntake}
+                onApplyEgyptianPatch={handleApplyEgyptianPatch}
                 onUpdateScribe={handleUpdateScribe}
                 onTranscribeAndStructure={(blob, name) =>
                   void handleTranscribeAndStructure(blob, name)
@@ -970,7 +1038,12 @@ export default function App() {
               <Tab3PatientPack
                 lang={lang}
                 role={role}
+                preferredProvider={preferredProvider}
                 encounter={encounter}
+                arabicDialect={arabicDialect}
+                groqConfigured={groqConfigured}
+                geminiTtsConfigured={geminiTtsConfigured}
+                onChangeArabicDialect={handleChangeArabicDialect}
                 generatingDraft={generatingDraft}
                 googleFormSubmission={googleFormSubmission}
                 errorMessage={packError}

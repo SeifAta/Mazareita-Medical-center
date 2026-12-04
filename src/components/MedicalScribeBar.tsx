@@ -15,6 +15,7 @@ import {
 import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import { getUiCopy } from '../i18n/translations.ts';
 import type {
+  ScribeDialect,
   ScribeMetadata,
   ScribeRecordingMode,
   UiLanguage,
@@ -26,7 +27,7 @@ const BAR_COUNT = 12;
 interface MedicalScribeBarProps {
   lang: UiLanguage;
   scribe: ScribeMetadata;
-  groqConfigured: boolean;
+  transcribeConfigured: boolean;
   transcribing: boolean;
   structuring: boolean;
   scribeError: string;
@@ -69,7 +70,7 @@ function extensionForMime(mimeType: string): string {
 export function MedicalScribeBar({
   lang,
   scribe,
-  groqConfigured,
+  transcribeConfigured,
   transcribing,
   structuring,
   scribeError,
@@ -78,6 +79,11 @@ export function MedicalScribeBar({
   onRestructureTranscript,
 }: MedicalScribeBarProps) {
   const t = getUiCopy(lang);
+  const activeDialect: ScribeDialect = scribe?.dialect || 'ar_eg';
+  const activeMode: ScribeRecordingMode = scribe?.mode || 'ambient_dialogue';
+  const rawTranscriptText = scribe?.rawTranscript || '';
+  const safeSegments = Array.isArray(scribe?.segments) ? scribe.segments : [];
+  const safeRedFlags = Array.isArray(scribe?.redFlags) ? scribe.redFlags : [];
 
   const [recordingState, setRecordingState] = useState<'idle' | 'recording' | 'paused'>('idle');
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
@@ -312,48 +318,66 @@ export function MedicalScribeBar({
 
   const busy = transcribing || structuring;
   const combinedError = localError || scribeError;
-  const hasTranscript = Boolean(scribe.rawTranscript.trim());
+  const hasTranscript = Boolean(rawTranscriptText.trim());
 
   const modeLabel = (m: ScribeRecordingMode) =>
     m === 'ambient_dialogue' ? t.scribeAmbientMode : t.scribeDictationMode;
 
   return (
-    <div className="space-y-3 border-b border-[#1677C8]/15 pb-4">
-      {/* Header Row: Title + Segmented Mode Toggle */}
+    <div className="space-y-3 rounded-xl border border-[#0F2744]/10 bg-[#F8FAFC] p-3.5">
+      {/* Header Row: Title + Dialect + Segmented Mode Toggle */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-xs font-bold text-[#183247]">
-          <Mic className="h-4 w-4 text-[#1677C8]" />
+        <div className="flex items-center gap-2 text-xs font-bold text-[#0F2744]">
+          <Mic className="h-3.5 w-3.5 text-[#0D9488]" />
           <span>{t.scribeTitle}</span>
         </div>
 
-        <div
-          role="group"
-          aria-label="Scribe Recording Mode"
-          className="inline-flex items-center gap-1 rounded-lg bg-[#EFF7FC] p-1 border border-[#1677C8]/15"
-        >
-          {(['ambient_dialogue', 'dictation'] as const).map((modeOpt) => {
-            const active = scribe.mode === modeOpt;
-            return (
-              <button
-                key={modeOpt}
-                type="button"
-                disabled={recordingState !== 'idle' || busy}
-                onClick={() => onUpdateScribe({ mode: modeOpt })}
-                className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${
-                  active
-                    ? 'bg-white text-[#1677C8] shadow-xs'
-                    : 'text-[#183247]/70 hover:text-[#183247]'
-                }`}
-              >
-                {modeLabel(modeOpt)}
-              </button>
-            );
-          })}
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            aria-label={lang === 'ar' ? 'لهجة الحديث' : 'Speech Dialect'}
+            disabled={recordingState !== 'idle' || busy}
+            value={activeDialect}
+            onChange={(e) => onUpdateScribe({ dialect: e.target.value as ScribeDialect })}
+            className="clinical-input rounded-lg px-2.5 py-1 text-[11px] font-semibold disabled:opacity-60 cursor-pointer"
+          >
+            <option value="ar_eg">
+              {lang === 'ar' ? 'مصري (العامية المصرية)' : 'Egyptian Arabic (ar-EG)'}
+            </option>
+            <option value="auto_eg_en">
+              {lang === 'ar' ? 'تلقائي (مصري + إنجليزي)' : 'Auto (EGY AR + EN)'}
+            </option>
+            <option value="en">{lang === 'ar' ? 'إنجليزي فقط' : 'English Only'}</option>
+          </select>
+
+          <div
+            role="group"
+            aria-label="Scribe Recording Mode"
+            className="inline-flex items-center gap-0.5 rounded-lg border border-[#0F2744]/10 bg-[#E2E8F0]/55 p-0.5"
+          >
+            {(['ambient_dialogue', 'dictation'] as const).map((modeOpt) => {
+              const active = activeMode === modeOpt;
+              return (
+                <button
+                  key={modeOpt}
+                  type="button"
+                  disabled={recordingState !== 'idle' || busy}
+                  onClick={() => onUpdateScribe({ mode: modeOpt })}
+                  className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${
+                    active
+                      ? 'bg-white text-[#0F2744] shadow-2xs'
+                      : 'text-[#52657D] hover:text-[#0F2744]'
+                  }`}
+                >
+                  {modeLabel(modeOpt)}
+                </button>
+              );
+            })}
+          </div>
         </div>
       </div>
 
       {/* Primary Action Strip: Mic Controls + Upload + Criteria Toggle */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           {recordingState === 'idle' ? (
             <>
@@ -361,7 +385,7 @@ export function MedicalScribeBar({
                 type="button"
                 disabled={busy}
                 onClick={() => void handleStartRecording()}
-                className="inline-flex items-center gap-2 rounded-lg bg-[#1677C8] px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#1262A7] disabled:opacity-55 whitespace-nowrap shrink-0 cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#0D9488] px-3 py-1.5 text-xs font-semibold text-white shadow-xs transition-all duration-150 hover:bg-[#0F766E] active:scale-[0.99] disabled:opacity-55 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Mic className="h-3.5 w-3.5" />
                 <span>{t.scribeRecordBtn}</span>
@@ -371,9 +395,9 @@ export function MedicalScribeBar({
                 type="button"
                 disabled={busy}
                 onClick={() => uploadInputRef.current?.click()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#1677C8]/25 bg-white px-3 py-2 text-xs font-semibold text-[#1677C8] transition-colors hover:bg-[#EFF7FC] disabled:opacity-55 whitespace-nowrap shrink-0 cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#0F2744]/15 bg-white px-3 py-1.5 text-xs font-semibold text-[#0F2744] transition-all duration-150 hover:border-[#0D9488]/45 hover:bg-[#F0FDFA]/40 active:scale-[0.99] disabled:opacity-55 whitespace-nowrap shrink-0 cursor-pointer"
               >
-                <FileAudio className="h-3.5 w-3.5" />
+                <FileAudio className="h-3.5 w-3.5 text-[#0D9488]" />
                 <span>{t.scribeUploadBtn}</span>
               </button>
 
@@ -389,7 +413,7 @@ export function MedicalScribeBar({
             <>
               {/* Live Audio Level Bars + Tabular Elapsed Timer */}
               <div
-                className="inline-flex items-center gap-2.5 rounded-lg border border-[#D9534F]/35 bg-[#D9534F]/8 px-3 py-1.5"
+                className="inline-flex items-center gap-2.5 rounded-lg border border-[#DC2626]/25 bg-[#FEF2F2] px-3 py-1.5"
                 dir="ltr"
               >
                 <div className="flex h-4 items-end gap-0.5" aria-hidden="true">
@@ -399,11 +423,11 @@ export function MedicalScribeBar({
                       style={{
                         transform: `scaleY(${recordingState === 'paused' ? 0.18 : lvl})`,
                       }}
-                      className="h-4 w-1 origin-bottom rounded-xs bg-[#D9534F] transition-transform duration-75"
+                      className="h-4 w-1 origin-bottom rounded-xs bg-[#DC2626] transition-transform duration-75"
                     />
                   ))}
                 </div>
-                <span className="font-mono text-xs font-semibold tabular-nums text-[#D9534F]">
+                <span className="font-mono text-xs font-semibold tabular-nums text-[#DC2626]">
                   {formatTimer(elapsedSeconds)}
                 </span>
               </div>
@@ -411,16 +435,16 @@ export function MedicalScribeBar({
               <button
                 type="button"
                 onClick={handleTogglePause}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#1677C8]/25 bg-white px-3 py-2 text-xs font-semibold text-[#183247] hover:bg-[#EFF7FC] whitespace-nowrap shrink-0 cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#0F2744]/15 bg-white px-2.5 py-1.5 text-xs font-semibold text-[#0F2744] transition-colors hover:bg-[#F1F5F9] whitespace-nowrap shrink-0 cursor-pointer"
               >
                 {recordingState === 'paused' ? (
                   <>
-                    <Play className="h-3.5 w-3.5 text-[#239B75]" />
+                    <Play className="h-3.5 w-3.5 text-[#059669]" />
                     <span>{t.scribeResumeBtn}</span>
                   </>
                 ) : (
                   <>
-                    <Pause className="h-3.5 w-3.5 text-[#1677C8]" />
+                    <Pause className="h-3.5 w-3.5 text-[#0D9488]" />
                     <span>{t.scribePauseBtn}</span>
                   </>
                 )}
@@ -429,7 +453,7 @@ export function MedicalScribeBar({
               <button
                 type="button"
                 onClick={handleStopAndTranscribe}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#D9534F] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#C04440] whitespace-nowrap shrink-0 cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#DC2626] px-3 py-1.5 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-[#B91C1C] whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Square className="h-3.5 w-3.5 fill-current" />
                 <span>{t.scribeStopBtn}</span>
@@ -439,7 +463,7 @@ export function MedicalScribeBar({
                 type="button"
                 onClick={handleDiscardRecording}
                 title={t.scribeDiscardBtn}
-                className="inline-flex items-center gap-1 rounded-lg border border-[#183247]/20 bg-white px-2.5 py-2 text-xs font-medium text-[#183247]/75 hover:text-[#D9534F] whitespace-nowrap shrink-0 cursor-pointer"
+                className="inline-flex items-center gap-1 rounded-lg border border-[#0F2744]/15 bg-white px-2.5 py-1.5 text-xs font-medium text-[#52657D] transition-colors hover:border-[#DC2626]/35 hover:text-[#DC2626] whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Trash2 className="h-3.5 w-3.5" />
                 <span>{t.scribeDiscardBtn}</span>
@@ -451,7 +475,7 @@ export function MedicalScribeBar({
         <button
           type="button"
           onClick={() => setShowCriteria((v) => !v)}
-          className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#1677C8] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+          className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#0F766E] hover:text-[#0D9488] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
         >
           <SlidersHorizontal className="h-3.5 w-3.5" />
           <span>{t.scribeCriteriaToggle}</span>
@@ -463,19 +487,19 @@ export function MedicalScribeBar({
         </button>
       </div>
 
-      {/* Missing GROQ_API_KEY non-blocking guidance */}
-      {!groqConfigured && (
-        <div className="flex items-start gap-2 rounded-lg border border-[#E5A23B]/45 bg-[#E5A23B]/10 px-3 py-2 text-[11px] text-[#183247]">
-          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#B87714]" />
+      {/* Missing transcription provider non-blocking guidance */}
+      {!transcribeConfigured && (
+        <div className="flex items-start gap-2 rounded-lg border border-[#FDE68A] bg-[#FFFBEB] px-3 py-2 text-[11px] text-[#92400E]">
+          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#B45309]" />
           <span>{t.scribeSecretMissingNote}</span>
         </div>
       )}
 
       {/* Collapsible Structured Criteria Drawer */}
       {showCriteria && (
-        <div className="space-y-2 rounded-lg border border-[#1677C8]/20 bg-[#EFF7FC]/65 p-3 text-xs">
-          <p className="text-[11px] font-medium text-[#183247]/80">{t.scribeCriteriaHint}</p>
-          <p className="text-[11px] text-[#183247]/65 leading-relaxed">
+        <div className="space-y-2 rounded-lg border border-[#0F2744]/10 bg-white p-3 text-xs">
+          <p className="text-[11px] font-semibold text-[#0F2744]">{t.scribeCriteriaHint}</p>
+          <p className="text-[11px] text-[#52657D] leading-relaxed">
             {lang === 'ar'
               ? '١) S: الشكوى وتاريخ المرض والحساسية · ٢) O: العلامات الحيوية والفحص (اختياري عند عدم الإجراء) · ٣) A: التقييم والتشخيصات · ٤) P: الخطة والمتابعة · ٥) الأدوية للتحقق عبر OpenFDA · ٦) علامات الخطر العاجلة.'
               : '1) S: Subjective/HPI/Allergies · 2) O: Objective/Exam (optional if unperformed) · 3) A: Assessment/Diagnoses · 4) P: Plan/Follow-Up · 5) Medications for OpenFDA Brand-to-INN · 6) Urgent Red Flags.'}
@@ -483,28 +507,28 @@ export function MedicalScribeBar({
           <textarea
             rows={2}
             dir="auto"
-            value={scribe.customCriteriaNotes}
+            value={scribe?.customCriteriaNotes || ''}
             onChange={(e) => onUpdateScribe({ customCriteriaNotes: e.target.value })}
             placeholder={
               lang === 'ar'
                 ? 'أضف معايير أو تعليمات إضافية مخصصة (اختياري)...'
                 : 'Optional extra structuring rules (e.g., emphasize cardiac risk factors or Arabic summary bullets)...'
             }
-            className="w-full rounded-lg border border-[#1677C8]/20 bg-white px-2.5 py-1.5 text-xs text-[#183247] focus:border-[#1677C8] focus:outline-none"
+            className="clinical-input w-full rounded-lg px-3 py-2 text-xs placeholder:text-[#94A3B8]"
           />
         </div>
       )}
 
       {/* Multi-Stage Transcription / Structuring Progress */}
       {transcribing && (
-        <div className="flex items-center gap-2 rounded-lg bg-[#EFF7FC] px-3 py-2 text-xs font-medium text-[#1677C8]">
+        <div className="flex items-center gap-2 rounded-lg border border-[#0D9488]/20 bg-[#F0FDFA] px-3 py-2 text-xs font-medium text-[#0F766E]">
           <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
           <span>{t.scribeTranscribingBadge}</span>
         </div>
       )}
 
       {structuring && (
-        <div className="flex items-center gap-2 rounded-lg bg-[#EFF7FC] px-3 py-2 text-xs font-medium text-[#1677C8]">
+        <div className="flex items-center gap-2 rounded-lg border border-[#0D9488]/20 bg-[#F0FDFA] px-3 py-2 text-xs font-medium text-[#0F766E]">
           <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
           <span>{t.scribeStructuringBadge}</span>
         </div>
@@ -512,7 +536,7 @@ export function MedicalScribeBar({
 
       {/* Error State */}
       {combinedError && (
-        <div className="flex items-start gap-2 rounded-lg border border-[#D9534F]/35 bg-[#D9534F]/10 px-3 py-2 text-xs text-[#D9534F]">
+        <div className="flex items-start gap-2 rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-xs text-[#DC2626]">
           <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
           <span>{combinedError}</span>
         </div>
@@ -520,21 +544,21 @@ export function MedicalScribeBar({
 
       {/* Editable Raw Transcript Preview + Unboxed Metadata + Red Flags */}
       {hasTranscript && (
-        <div className="space-y-2.5 pt-1">
+        <div className="space-y-2.5 border-t border-[#0F2744]/8 pt-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <span className="text-xs font-semibold text-[#183247]">{t.scribeTranscriptLabel}</span>
-              <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[#183247]/65">
+              <span className="text-xs font-semibold text-[#0F2744]">{t.scribeTranscriptLabel}</span>
+              <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[#52657D]">
                 <span className="font-mono tabular-nums" dir="ltr">
-                  {scribe.detectedLanguage ? `Lang: ${scribe.detectedLanguage}` : 'Lang: auto'}
+                  {scribe?.detectedLanguage ? `Lang: ${scribe.detectedLanguage}` : 'Lang: auto'}
                 </span>
                 <span aria-hidden="true">·</span>
                 <span className="font-mono tabular-nums" dir="ltr">
-                  {formatTimer(scribe.durationSeconds)}
+                  {formatTimer(scribe?.durationSeconds || 0)}
                 </span>
                 <span aria-hidden="true">·</span>
-                <span>{modeLabel(scribe.mode)}</span>
-                {scribe.modelUsed && (
+                <span>{modeLabel(activeMode)}</span>
+                {scribe?.modelUsed && (
                   <>
                     <span aria-hidden="true">·</span>
                     <span className="font-mono" dir="ltr">
@@ -549,7 +573,7 @@ export function MedicalScribeBar({
               type="button"
               disabled={busy}
               onClick={onRestructureTranscript}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#1677C8]/30 bg-white px-3 py-1.5 text-xs font-semibold text-[#1677C8] hover:bg-[#EFF7FC] disabled:opacity-55 whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#0D9488]/30 bg-white px-3 py-1 text-xs font-semibold text-[#0F766E] transition-colors hover:bg-[#F0FDFA] disabled:opacity-55 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${structuring ? 'animate-spin' : ''}`} />
               <span>{t.scribeRestructureBtn}</span>
@@ -559,22 +583,22 @@ export function MedicalScribeBar({
           <textarea
             rows={4}
             dir="auto"
-            value={scribe.rawTranscript}
+            value={rawTranscriptText}
             onChange={(e) => onUpdateScribe({ rawTranscript: e.target.value })}
-            className="w-full rounded-lg border border-[#1677C8]/20 bg-[#EFF7FC]/40 p-2.5 text-xs leading-relaxed text-[#183247] focus:border-[#1677C8] focus:bg-white focus:outline-none"
+            className="clinical-input w-full rounded-lg p-2.5 text-xs leading-relaxed"
           />
 
-          {scribe.segments.length > 0 && (
+          {safeSegments.length > 0 && (
             <div>
               <button
                 type="button"
                 onClick={() => setShowSegments((v) => !v)}
-                className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#1677C8] hover:underline cursor-pointer"
+                className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0F766E] hover:underline cursor-pointer"
               >
                 <span>
                   {lang === 'ar'
-                    ? `عرض المقاطع الزمنية (${scribe.segments.length})`
-                    : `Timeline Segments (${scribe.segments.length})`}
+                    ? `عرض المقاطع الزمنية (${safeSegments.length})`
+                    : `Timeline Segments (${safeSegments.length})`}
                 </span>
                 {showSegments ? (
                   <ChevronUp className="h-3 w-3" />
@@ -583,11 +607,11 @@ export function MedicalScribeBar({
                 )}
               </button>
               {showSegments && (
-                <div className="mt-1.5 max-h-36 overflow-y-auto space-y-1 border-t border-[#1677C8]/10 pt-2 text-[11px]">
-                  {scribe.segments.map((seg) => (
-                    <div key={seg.id} className="flex items-start gap-2.5 text-[#183247]/80">
+                <div className="mt-1.5 max-h-36 overflow-y-auto space-y-1 border-t border-[#0F2744]/8 pt-2 text-[11px]">
+                  {safeSegments.map((seg) => (
+                    <div key={seg.id} className="flex items-start gap-2.5 text-[#334155]">
                       <span
-                        className="font-mono tabular-nums text-[10px] text-[#1677C8] shrink-0 pt-0.5"
+                        className="font-mono tabular-nums text-[10px] font-medium text-[#0D9488] shrink-0 pt-0.5"
                         dir="ltr"
                       >
                         {formatTimer(seg.startSeconds)}–{formatTimer(seg.endSeconds)}
@@ -600,14 +624,14 @@ export function MedicalScribeBar({
             </div>
           )}
 
-          {scribe.redFlags.length > 0 && (
-            <div className="rounded-lg border border-[#D9534F]/25 bg-[#D9534F]/5 p-2.5 text-xs">
-              <div className="flex items-center gap-1.5 font-semibold text-[#D9534F]">
+          {safeRedFlags.length > 0 && (
+            <div className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] p-3 text-xs">
+              <div className="flex items-center gap-1.5 font-semibold text-[#DC2626]">
                 <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                 <span>{t.scribeRedFlagsTitle}</span>
               </div>
-              <ul className="mt-1 list-disc space-y-0.5 ps-5 text-[11px] text-[#183247]/85">
-                {scribe.redFlags.map((flag, idx) => (
+              <ul className="mt-1.5 list-disc space-y-0.5 ps-5 text-[11px] text-[#7F1D1D]">
+                {safeRedFlags.map((flag, idx) => (
                   <li key={idx} dir="auto">
                     {flag}
                   </li>
