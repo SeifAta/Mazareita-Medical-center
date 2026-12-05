@@ -350,99 +350,97 @@ CRITICAL SAFETY RULES (ZERO FABRICATION):
     verificationNote: f.verificationNote || '',
   }));
 
-  // Parallel OpenFDA lookups for extracted medications
-  const medications: MedicationIntelligenceItem[] = await Promise.all(
-    (raw.medications || []).map(async (med, idx) => {
-      const alias =
-        resolveArabicDrugAlias(med.brandName || med.originalEntry) ||
-        resolveArabicDrugAlias(med.innGenericName);
-      const normalizedBrand = med.brandName || alias?.brandLatin || '';
-      const normalizedInn = med.innGenericName || alias?.inn || '';
+  // Run OpenFDA drug lookups, NLM ICD-10 registry lookups, and PubMed search concurrently
+  const [medications, icd10Suggestions, pubmed] = await Promise.all([
+    Promise.all(
+      (raw.medications || []).map(async (med, idx): Promise<MedicationIntelligenceItem> => {
+        const alias =
+          resolveArabicDrugAlias(med.brandName || med.originalEntry) ||
+          resolveArabicDrugAlias(med.innGenericName);
+        const normalizedBrand = med.brandName || alias?.brandLatin || '';
+        const normalizedInn = med.innGenericName || alias?.inn || '';
 
-      const lookup = await lookupOpenFdaDrug({
-        brandOrTerm: normalizedBrand || normalizeArabicDigitsToLatin(med.originalEntry),
-        innCandidate: normalizedInn,
-      });
+        const lookup = await lookupOpenFdaDrug({
+          brandOrTerm: normalizedBrand || normalizeArabicDigitsToLatin(med.originalEntry),
+          innCandidate: normalizedInn,
+        });
 
-      const primaryCandidate = lookup.candidates[0];
-      const distinctGenerics = new Set(
-        lookup.candidates.map((c) => c.genericName.toLowerCase()).filter(Boolean)
-      );
-      const multipleMatches = distinctGenerics.size > 1 || med.isAmbiguousBrand;
+        const primaryCandidate = lookup.candidates[0];
+        const distinctGenerics = new Set(
+          lookup.candidates.map((c) => c.genericName.toLowerCase()).filter(Boolean)
+        );
+        const multipleMatches = distinctGenerics.size > 1 || med.isAmbiguousBrand;
 
-      let verificationStatus: MedicationIntelligenceItem['verificationStatus'] =
-        'inn_resolved_no_fda_match';
-      if (lookup.serviceError && lookup.candidates.length === 0) {
-        verificationStatus = 'service_unavailable';
-      } else if (lookup.candidates.length > 0 && multipleMatches) {
-        verificationStatus = 'ambiguous_needs_review';
-      } else if (lookup.candidates.length > 0) {
-        verificationStatus = 'verified_openfda';
-      }
+        let verificationStatus: MedicationIntelligenceItem['verificationStatus'] =
+          'inn_resolved_no_fda_match';
+        if (lookup.serviceError && lookup.candidates.length === 0) {
+          verificationStatus = 'service_unavailable';
+        } else if (lookup.candidates.length > 0 && multipleMatches) {
+          verificationStatus = 'ambiguous_needs_review';
+        } else if (lookup.candidates.length > 0) {
+          verificationStatus = 'verified_openfda';
+        }
 
-      return {
-        id: `med_${idx}_${crypto.randomUUID().slice(0, 6)}`,
-        originalEntry: med.originalEntry,
-        enteredDoseOrRegimen: med.enteredDoseOrRegimen || '',
-        brandName: normalizedBrand || primaryCandidate?.brandName || '',
-        innGenericName: normalizedInn || primaryCandidate?.genericName || '',
-        activeIngredients: primaryCandidate?.activeIngredients || (normalizedInn ? [normalizedInn] : []),
-        strength: primaryCandidate?.strength || '',
-        dosageForm: primaryCandidate?.dosageForm || '',
-        route: primaryCandidate?.route || '',
-        isAmbiguousBrand: multipleMatches,
-        ambiguousNote:
-          med.ambiguousNote ||
-          (distinctGenerics.size > 1
-            ? 'Multiple active ingredient formulations matched in OpenFDA; verify exact product.'
-            : ''),
-        regulatoryInfo: {
-          warnings: primaryCandidate?.warnings || [],
-          contraindications: primaryCandidate?.contraindications || [],
-          adverseReactions: primaryCandidate?.adverseReactions || [],
-          drugInteractions: primaryCandidate?.drugInteractions || [],
-          indicationsAndUsage: primaryCandidate?.indicationsAndUsage || [],
-        },
-        openFdaCandidates: lookup.candidates,
-        selectedCandidateSetId: primaryCandidate?.setId,
-        openFdaQueryUrl: lookup.queryUrl,
-        source: lookup.source,
-        retrievalDate: lookup.retrievalDate,
-        verificationStatus,
-        clinicianVerified: false,
-        egyptianAuthorizationNote:
-          'OpenFDA reflects US FDA labeling; verify local Egyptian Drug Authority (EDA) product registration and pack strength independently.',
-      };
-    })
-  );
-
-  // Parallel NLM ClinicalTables ICD-10-CM registry lookups (NEVER invent ICD-10 codes)
-  const icd10Suggestions: Icd10Suggestion[] = await Promise.all(
-    (raw.diagnosisConcepts || []).slice(0, 6).map(async (diag, idx) => {
-      const reg = await searchIcd10Registry(diag.clinicalTerm, 3);
-      const topMatch = reg.matches[0];
-      return {
-        id: `icd_${idx}_${crypto.randomUUID().slice(0, 6)}`,
-        code: topMatch ? topMatch.code : 'UNMAPPED',
-        description: topMatch
-          ? topMatch.description
-          : `${diag.clinicalTerm} (No exact NLM ICD-10-CM match — manual lookup required)`,
-        diagnosisStatus: diag.diagnosisStatus === 'confirmed' ? 'confirmed' : 'suspected',
-        insufficientDocumentation: Boolean(diag.insufficientDocumentation) || !topMatch,
-        documentationGapNote:
-          diag.documentationGapNote ||
-          (!topMatch ? 'Terminology search returned no direct code; search manually.' : ''),
-        codingSystemVersion: reg.codingSystemVersion,
-        dataSource: reg.source,
-        validatedAgainstRegistry: Boolean(topMatch),
-        clinicianConfirmed: false,
-        rationale: diag.rationale || '',
-      };
-    })
-  );
-
-  // Live PubMed E-utilities retrieval
-  const pubmed = await searchPubMedEvidence(raw.pubmedSearchQuery || '');
+        return {
+          id: `med_${idx}_${crypto.randomUUID().slice(0, 6)}`,
+          originalEntry: med.originalEntry,
+          enteredDoseOrRegimen: med.enteredDoseOrRegimen || '',
+          brandName: normalizedBrand || primaryCandidate?.brandName || '',
+          innGenericName: normalizedInn || primaryCandidate?.genericName || '',
+          activeIngredients: primaryCandidate?.activeIngredients || (normalizedInn ? [normalizedInn] : []),
+          strength: primaryCandidate?.strength || '',
+          dosageForm: primaryCandidate?.dosageForm || '',
+          route: primaryCandidate?.route || '',
+          isAmbiguousBrand: multipleMatches,
+          ambiguousNote:
+            med.ambiguousNote ||
+            (distinctGenerics.size > 1
+              ? 'Multiple active ingredient formulations matched in OpenFDA; verify exact product.'
+              : ''),
+          regulatoryInfo: {
+            warnings: primaryCandidate?.warnings || [],
+            contraindications: primaryCandidate?.contraindications || [],
+            adverseReactions: primaryCandidate?.adverseReactions || [],
+            drugInteractions: primaryCandidate?.drugInteractions || [],
+            indicationsAndUsage: primaryCandidate?.indicationsAndUsage || [],
+          },
+          openFdaCandidates: lookup.candidates,
+          selectedCandidateSetId: primaryCandidate?.setId,
+          openFdaQueryUrl: lookup.queryUrl,
+          source: lookup.source,
+          retrievalDate: lookup.retrievalDate,
+          verificationStatus,
+          clinicianVerified: false,
+          egyptianAuthorizationNote:
+            'OpenFDA reflects US FDA labeling; verify local Egyptian Drug Authority (EDA) product registration and pack strength independently.',
+        };
+      })
+    ),
+    Promise.all(
+      (raw.diagnosisConcepts || []).slice(0, 6).map(async (diag, idx): Promise<Icd10Suggestion> => {
+        const reg = await searchIcd10Registry(diag.clinicalTerm, 3);
+        const topMatch = reg.matches[0];
+        return {
+          id: `icd_${idx}_${crypto.randomUUID().slice(0, 6)}`,
+          code: topMatch ? topMatch.code : 'UNMAPPED',
+          description: topMatch
+            ? topMatch.description
+            : `${diag.clinicalTerm} (No exact NLM ICD-10-CM match — manual lookup required)`,
+          diagnosisStatus: diag.diagnosisStatus === 'confirmed' ? 'confirmed' : 'suspected',
+          insufficientDocumentation: Boolean(diag.insufficientDocumentation) || !topMatch,
+          documentationGapNote:
+            diag.documentationGapNote ||
+            (!topMatch ? 'Terminology search returned no direct code; search manually.' : ''),
+          codingSystemVersion: reg.codingSystemVersion,
+          dataSource: reg.source,
+          validatedAgainstRegistry: Boolean(topMatch),
+          clinicianConfirmed: false,
+          rationale: diag.rationale || '',
+        };
+      })
+    ),
+    searchPubMedEvidence(raw.pubmedSearchQuery || ''),
+  ]);
 
   // If PubMed returned citations, generate a concise bilingual evidence interpretation clearly labeled as AI interpretation
   if (pubmed.status === 'loaded' && pubmed.citations.length > 0) {
@@ -452,15 +450,15 @@ CRITICAL SAFETY RULES (ZERO FABRICATION):
         aiInterpretationAr: string;
       }>({
         systemInstruction:
-          'Summarize the clinical relevance of the retrieved PubMed citations ONLY based on the titles and abstracts provided. Explicitly frame this as supporting literature interpretation requiring clinical judgment. Do not invent citations or facts outside the abstracts.',
+          'Summarize the clinical relevance of the retrieved PubMed citations in 2 concise sentences ONLY based on the titles and abstracts provided. Explicitly frame this as supporting literature interpretation requiring clinical judgment. Do not invent citations or facts outside the abstracts.',
         prompt: JSON.stringify({
           assessment: raw.soapSummary.assessment,
-          citations: pubmed.citations.map((c) => ({
+          citations: pubmed.citations.slice(0, 4).map((c) => ({
             pmid: c.pmid,
             title: c.title,
             journal: c.journal,
             year: c.pubYear,
-            abstract: c.abstractText.slice(0, 700),
+            abstract: c.abstractText.slice(0, 450),
           })),
         }),
         responseSchema: {
@@ -472,6 +470,8 @@ CRITICAL SAFETY RULES (ZERO FABRICATION):
           required: ['aiInterpretationEn', 'aiInterpretationAr'],
         },
         preferredProvider,
+        timeoutMs: 5500,
+        maxTokensOverride: 450,
       });
       pubmed.aiInterpretationEn = interp.data.aiInterpretationEn;
       pubmed.aiInterpretationAr = interp.data.aiInterpretationAr;

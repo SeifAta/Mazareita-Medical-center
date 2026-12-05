@@ -260,6 +260,11 @@ export async function transcribeAudioWithGemini(params: {
   };
 }
 
+const EGYPTIAN_COLLOQUIAL_MARKERS_RE =
+  /(?:^|\s)(?:حاسس|بقالي|بقاله|نهجان|دوخة|مفيش|معنديش|باخد|بياخد|برشام|وجع|كحة|دلوقتي|عايز|محتاج|إيه|ليه|إزاي|أيوة|عشان|كده|زغللة|همدان|تكسير|تزييق|على الريق)(?:\s|$|[،.!؟])/;
+const FORMAL_MSA_MARKERS_RE =
+  /(?:أشعر\s+ب|أعاني\s+من|منذ\s+|لا\s+أستطيع|لا\s+يمكنني|ليس\s+لدي|أتناول|يتناول|سعال|دوار|غثيان|ضيق\s+في\s+التنفس|ارتفاع\s+في\s+درجة\s+الحرارة|بعد\s+تناول\s+الطعام|على\s+معدة\s+فارغة|الآن\b|ماذا\b|لماذا\b|كيف\b)/;
+
 async function restoreEgyptianDialectTranscript(params: {
   rawTranscript: string;
   segments: ScribeTranscriptSegment[];
@@ -279,6 +284,18 @@ async function restoreEgyptianDialectTranscript(params: {
     };
   }
 
+  // Fast-path: if Whisper already produced Egyptian dialect without formal MSA markers, skip extra LLM round-trip
+  if (
+    EGYPTIAN_COLLOQUIAL_MARKERS_RE.test(params.rawTranscript) &&
+    !FORMAL_MSA_MARKERS_RE.test(params.rawTranscript)
+  ) {
+    return {
+      rawTranscript: params.rawTranscript,
+      segments: params.segments,
+      restored: true,
+    };
+  }
+
   try {
     const modeNote =
       params.mode === 'ambient_dialogue'
@@ -289,6 +306,9 @@ async function restoreEgyptianDialectTranscript(params: {
       params.dialect === 'auto_eg_en'
         ? 'Keep any English words, phrases, or medical terms 100% unchanged in English; ONLY restore Arabic segments/clauses from MSA into natural spoken Egyptian Arabic.'
         : 'Restore the Arabic phrasing from Modern Standard Arabic (الفصحى) into natural spoken Egyptian Arabic (العامية المصرية), while keeping any spoken English medical/drug names intact.';
+
+    const includeMultiSegments = params.segments.length > 1;
+    const expectedSegCount = includeMultiSegments ? params.segments.length : 0;
 
     const resp = await generateStructuredJson<{
       egyptianTranscript: string;
@@ -312,10 +332,10 @@ STRICT CONVERSION RULES:
    - هذا / هذه / ذلك / ماذا / لماذا / كيف / نعم / الآن -> ده / دي / كده / إيه / ليه / إزاي / أيوة / دلوقتي
    - أريد / أحتاج -> عايز / محتاج
 2. ZERO FABRICATION & ZERO OMISSION: Preserve EVERY symptom, duration, vital sign, lab number, medication brand/generic name, dose, frequency, allergy, and negation exactly.
-3. Preserve segmentTexts with the EXACT same array length as input segments (${params.segments.length} items). If input segments is empty, return [].`,
+3. Preserve segmentTexts with ${expectedSegCount} item(s). If input segments is empty, return [].`,
       prompt: JSON.stringify({
         whisperTranscript: params.rawTranscript,
-        segments: params.segments.map((s) => s.text),
+        segments: includeMultiSegments ? params.segments.map((s) => s.text) : [],
       }),
       responseSchema: {
         type: Type.OBJECT,
@@ -328,7 +348,8 @@ STRICT CONVERSION RULES:
         },
         required: ['egyptianTranscript', 'segmentTexts'],
       },
-      preferredProvider: 'gemini',
+      timeoutMs: 6500,
+      maxTokensOverride: 900,
       validateOutput: (data) => validateDialectRestorationOutput(data, params.rawTranscript),
     });
 
@@ -342,13 +363,16 @@ STRICT CONVERSION RULES:
     }
 
     const restoredSegments =
+      includeMultiSegments &&
       Array.isArray(resp.data.segmentTexts) &&
       resp.data.segmentTexts.length === params.segments.length
         ? params.segments.map((seg, i) => ({
             ...seg,
             text: (resp.data.segmentTexts[i] || seg.text).trim(),
           }))
-        : params.segments;
+        : params.segments.length === 1
+          ? [{ ...params.segments[0], text: restoredText }]
+          : params.segments;
 
     return {
       rawTranscript: restoredText,

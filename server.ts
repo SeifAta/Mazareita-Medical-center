@@ -15,7 +15,7 @@ import type {
   ScribeEngine,
   ScribeRecordingMode,
 } from './src/types/clinical.ts';
-import { getAvailableProviders } from './server/aiProvider.ts';
+import { getAvailableProviders, warmProviderCatalogs } from './server/aiProvider.ts';
 import {
   analyzeClinicalEncounter,
   buildBilingualPatientPack,
@@ -753,6 +753,7 @@ async function startServer(): Promise<void> {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Sanad Clinical server running on http://0.0.0.0:${PORT}`);
+    warmProviderCatalogs();
   });
 }
 

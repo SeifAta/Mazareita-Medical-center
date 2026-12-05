@@ -20,6 +20,52 @@ const NCBI_TOOL_EMAIL = process.env.NCBI_TOOL_EMAIL || 'clinical-docs-workbench@
 
 const CLINICAL_TABLES_ICD10 = 'https://clinicaltables.nlm.nih.gov/api/icd10cm/v3/search';
 
+const EXTERNAL_CACHE_TTL_MS = 15 * 60 * 1000;
+const MAX_EXTERNAL_CACHE_ENTRIES = 250;
+
+interface CacheEntry<T> {
+  expiresAt: number;
+  value: T;
+}
+
+function readCache<T>(map: Map<string, CacheEntry<T>>, key: string): T | null {
+  const hit = map.get(key);
+  if (!hit) return null;
+  if (Date.now() > hit.expiresAt) {
+    map.delete(key);
+    return null;
+  }
+  return hit.value;
+}
+
+function writeCache<T>(map: Map<string, CacheEntry<T>>, key: string, value: T): void {
+  if (map.size >= MAX_EXTERNAL_CACHE_ENTRIES) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) map.delete(oldestKey);
+  }
+  map.set(key, { expiresAt: Date.now() + EXTERNAL_CACHE_TTL_MS, value });
+}
+
+const openFdaCache = new Map<
+  string,
+  CacheEntry<{
+    candidates: OpenFdaCandidate[];
+    source: string;
+    queryUrl: string;
+    serviceError?: string;
+  }>
+>();
+const icd10Cache = new Map<
+  string,
+  CacheEntry<{
+    matches: Array<{ code: string; description: string }>;
+    source: string;
+    codingSystemVersion: string;
+    serviceError?: string;
+  }>
+>();
+const pubmedCache = new Map<string, CacheEntry<PubMedEvidenceBundle>>();
+
 let lastPubMedCallAt = 0;
 
 async function fetchWithTimeout(
@@ -190,15 +236,25 @@ export async function lookupOpenFdaDrug(params: {
     };
   }
 
+  const cacheKey = `${cleanBrand.toLowerCase()}|${cleanInn.toLowerCase()}|${usanAlias.toLowerCase()}`;
+  const cachedFda = readCache(openFdaCache, cacheKey);
+  if (cachedFda) {
+    return {
+      ...cachedFda,
+      retrievalDate,
+    };
+  }
+
   // Optional MCP bridge if explicitly configured
   const mcpResults = await tryOpenFdaMcp(cleanBrand || cleanInn);
   if (mcpResults && mcpResults.length > 0) {
-    return {
+    const result = {
       candidates: mcpResults,
       source: 'OpenFDA MCP Integration Layer',
       queryUrl: `${OPENFDA_BASE}/drug/label.json`,
-      retrievalDate,
     };
+    writeCache(openFdaCache, cacheKey, result);
+    return { ...result, retrievalDate };
   }
 
   const queries: string[] = [];
@@ -210,61 +266,73 @@ export async function lookupOpenFdaDrug(params: {
     queries.push(`openfda.generic_name:"${cleanInn}"`);
     queries.push(`openfda.substance_name:"${cleanInn}"`);
   }
-  if (usanAlias) {
+  if (usanAlias && usanAlias.toLowerCase() !== cleanInn.toLowerCase()) {
     queries.push(`openfda.generic_name:"${usanAlias}"`);
-    queries.push(`openfda.substance_name:"${usanAlias}"`);
   }
   if (cleanBrand && !cleanInn) {
     queries.push(`openfda.generic_name:"${cleanBrand}"`);
   }
 
-  let sawServiceFailure = false;
-  let lastError = '';
-  let lastPublicUrl = `${OPENFDA_BASE}/drug/label.json`;
+  const uniqueQueries = Array.from(new Set(queries)).slice(0, 4);
+  const queryAttempts = await Promise.all(
+    uniqueQueries.map(async (searchExpr) => {
+      const publicUrl = new URL(`${OPENFDA_BASE}/drug/label.json`);
+      publicUrl.searchParams.set('search', searchExpr);
+      publicUrl.searchParams.set('limit', '5');
+      const publicUrlStr = publicUrl.toString();
 
-  for (const searchExpr of queries) {
-    const publicUrl = new URL(`${OPENFDA_BASE}/drug/label.json`);
-    publicUrl.searchParams.set('search', searchExpr);
-    publicUrl.searchParams.set('limit', '5');
-    lastPublicUrl = publicUrl.toString();
-
-    const fetchUrl = new URL(lastPublicUrl);
-    if (OPENFDA_API_KEY) {
-      fetchUrl.searchParams.set('api_key', OPENFDA_API_KEY);
-    }
-
-    try {
-      const resp = await fetchWithTimeout(fetchUrl.toString(), { method: 'GET' }, 8000);
-      if (resp.status === 404) {
-        continue;
+      const fetchUrl = new URL(publicUrlStr);
+      if (OPENFDA_API_KEY) {
+        fetchUrl.searchParams.set('api_key', OPENFDA_API_KEY);
       }
-      if (!resp.ok) {
-        sawServiceFailure = true;
-        lastError = `OpenFDA HTTP ${resp.status}`;
-        continue;
-      }
-      const data = (await resp.json()) as { results?: Array<Record<string, unknown>> };
-      if (Array.isArray(data.results) && data.results.length > 0) {
+
+      try {
+        const resp = await fetchWithTimeout(fetchUrl.toString(), { method: 'GET' }, 4500);
+        if (resp.status === 404) {
+          return { candidates: [] as OpenFdaCandidate[], queryUrl: publicUrlStr, error: '' };
+        }
+        if (!resp.ok) {
+          return {
+            candidates: [] as OpenFdaCandidate[],
+            queryUrl: publicUrlStr,
+            error: `OpenFDA HTTP ${resp.status}`,
+          };
+        }
+        const data = (await resp.json()) as { results?: Array<Record<string, unknown>> };
+        const candidates = Array.isArray(data.results) ? data.results.map(mapOpenFdaResult) : [];
+        return { candidates, queryUrl: publicUrlStr, error: '' };
+      } catch (err) {
         return {
-          candidates: data.results.map(mapOpenFdaResult),
-          source: 'OpenFDA REST API (https://api.fda.gov/drug/label.json)',
-          queryUrl: lastPublicUrl,
-          retrievalDate,
+          candidates: [] as OpenFdaCandidate[],
+          queryUrl: publicUrlStr,
+          error: err instanceof Error ? err.message : 'Network timeout',
         };
       }
-    } catch (err) {
-      sawServiceFailure = true;
-      lastError = err instanceof Error ? err.message : 'Network timeout';
-    }
+    })
+  );
+
+  const bestHit = queryAttempts.find((a) => a.candidates.length > 0);
+  if (bestHit) {
+    const result = {
+      candidates: bestHit.candidates,
+      source: 'OpenFDA REST API (https://api.fda.gov/drug/label.json)',
+      queryUrl: bestHit.queryUrl,
+    };
+    writeCache(openFdaCache, cacheKey, result);
+    return { ...result, retrievalDate };
   }
 
-  return {
-    candidates: [],
+  const firstErr = queryAttempts.find((a) => Boolean(a.error))?.error;
+  const emptyResult = {
+    candidates: [] as OpenFdaCandidate[],
     source: 'OpenFDA REST API (https://api.fda.gov/drug/label.json)',
-    queryUrl: lastPublicUrl,
-    retrievalDate,
-    serviceError: sawServiceFailure ? lastError : undefined,
+    queryUrl: queryAttempts[0]?.queryUrl || `${OPENFDA_BASE}/drug/label.json`,
+    serviceError: firstErr || undefined,
   };
+  if (!firstErr) {
+    writeCache(openFdaCache, cacheKey, emptyResult);
+  }
+  return { ...emptyResult, retrievalDate };
 }
 
 export async function searchIcd10Registry(
@@ -285,14 +353,21 @@ export async function searchIcd10Registry(
     };
   }
 
+  const clampedMax = Math.min(Math.max(maxList, 1), 25);
+  const icdCacheKey = `${cleanTerm.toLowerCase()}|${clampedMax}`;
+  const cachedIcd = readCache(icd10Cache, icdCacheKey);
+  if (cachedIcd) {
+    return cachedIcd;
+  }
+
   const url = new URL(CLINICAL_TABLES_ICD10);
   url.searchParams.set('sf', 'code,name');
   url.searchParams.set('df', 'code,name');
   url.searchParams.set('terms', cleanTerm);
-  url.searchParams.set('maxList', String(Math.min(Math.max(maxList, 1), 25)));
+  url.searchParams.set('maxList', String(clampedMax));
 
   try {
-    const resp = await fetchWithTimeout(url.toString(), { method: 'GET' }, 8000);
+    const resp = await fetchWithTimeout(url.toString(), { method: 'GET' }, 4500);
     if (!resp.ok) {
       return {
         matches: [],
@@ -307,11 +382,13 @@ export async function searchIcd10Registry(
       .filter((r) => Array.isArray(r) && typeof r[0] === 'string' && typeof r[1] === 'string')
       .map((r) => ({ code: String(r[0]), description: String(r[1]) }));
 
-    return {
+    const result = {
       matches,
       source: 'NLM Clinical Table Search Service (ICD-10-CM)',
       codingSystemVersion: 'ICD-10-CM (NLM v3)',
     };
+    writeCache(icd10Cache, icdCacheKey, result);
+    return result;
   } catch (err) {
     return {
       matches: [],
@@ -323,7 +400,7 @@ export async function searchIcd10Registry(
 }
 
 async function throttlePubMed(): Promise<void> {
-  const minIntervalMs = NCBI_API_KEY ? 120 : 380;
+  const minIntervalMs = NCBI_API_KEY ? 100 : 250;
   const elapsed = Date.now() - lastPubMedCallAt;
   if (elapsed < minIntervalMs) {
     await new Promise((resolve) => setTimeout(resolve, minIntervalMs - elapsed));
@@ -379,6 +456,14 @@ export async function searchPubMedEvidence(query: string): Promise<PubMedEvidenc
     };
   }
 
+  const cachedPubmed = readCache(pubmedCache, cleanQuery.toLowerCase());
+  if (cachedPubmed) {
+    return {
+      ...cachedPubmed,
+      retrievalDate,
+    };
+  }
+
   try {
     await throttlePubMed();
     const esearchUrl = new URL(`${PUBMED_BASE}esearch.fcgi`);
@@ -391,7 +476,7 @@ export async function searchPubMedEvidence(query: string): Promise<PubMedEvidenc
     esearchUrl.searchParams.set('email', NCBI_TOOL_EMAIL);
     if (NCBI_API_KEY) esearchUrl.searchParams.set('api_key', NCBI_API_KEY);
 
-    const searchResp = await fetchWithTimeout(esearchUrl.toString(), { method: 'GET' }, 9000);
+    const searchResp = await fetchWithTimeout(esearchUrl.toString(), { method: 'GET' }, 5500);
     if (!searchResp.ok) {
       return {
         searchQuery: cleanQuery,
@@ -410,7 +495,7 @@ export async function searchPubMedEvidence(query: string): Promise<PubMedEvidenc
     };
     const pmids = (searchJson.esearchresult?.idlist || []).slice(0, 5);
     if (pmids.length === 0) {
-      return {
+      const noResBundle: PubMedEvidenceBundle = {
         searchQuery: cleanQuery,
         retrievalDate,
         source: 'NCBI PubMed E-utilities (esearch / esummary / efetch)',
@@ -419,9 +504,11 @@ export async function searchPubMedEvidence(query: string): Promise<PubMedEvidenc
         aiInterpretationEn: '',
         aiInterpretationAr: '',
       };
+      writeCache(pubmedCache, cleanQuery.toLowerCase(), noResBundle);
+      return noResBundle;
     }
 
-    // Fetch bibliographic summaries via esummary.fcgi
+    // Fetch bibliographic summaries & abstracts concurrently after esearch
     await throttlePubMed();
     const esummaryUrl = new URL(`${PUBMED_BASE}esummary.fcgi`);
     esummaryUrl.searchParams.set('db', 'pubmed');
@@ -431,13 +518,6 @@ export async function searchPubMedEvidence(query: string): Promise<PubMedEvidenc
     esummaryUrl.searchParams.set('email', NCBI_TOOL_EMAIL);
     if (NCBI_API_KEY) esummaryUrl.searchParams.set('api_key', NCBI_API_KEY);
 
-    const summaryResp = await fetchWithTimeout(esummaryUrl.toString(), { method: 'GET' }, 9000);
-    const summaryJson = summaryResp.ok
-      ? ((await summaryResp.json()) as { result?: Record<string, Record<string, unknown>> })
-      : { result: {} };
-
-    // Fetch abstracts via efetch.fcgi
-    await throttlePubMed();
     const efetchUrl = new URL(`${PUBMED_BASE}efetch.fcgi`);
     efetchUrl.searchParams.set('db', 'pubmed');
     efetchUrl.searchParams.set('id', pmids.join(','));
@@ -446,7 +526,14 @@ export async function searchPubMedEvidence(query: string): Promise<PubMedEvidenc
     efetchUrl.searchParams.set('email', NCBI_TOOL_EMAIL);
     if (NCBI_API_KEY) efetchUrl.searchParams.set('api_key', NCBI_API_KEY);
 
-    const efetchResp = await fetchWithTimeout(efetchUrl.toString(), { method: 'GET' }, 10000);
+    const [summaryResp, efetchResp] = await Promise.all([
+      fetchWithTimeout(esummaryUrl.toString(), { method: 'GET' }, 5500),
+      fetchWithTimeout(efetchUrl.toString(), { method: 'GET' }, 6000),
+    ]);
+
+    const summaryJson = summaryResp.ok
+      ? ((await summaryResp.json()) as { result?: Record<string, Record<string, unknown>> })
+      : { result: {} };
     const efetchXml = efetchResp.ok ? await efetchResp.text() : '';
     const abstractMap = parseAbstractsFromEfetchXml(efetchXml);
 
@@ -478,7 +565,7 @@ export async function searchPubMedEvidence(query: string): Promise<PubMedEvidenc
       };
     });
 
-    return {
+    const loadedBundle: PubMedEvidenceBundle = {
       searchQuery: cleanQuery,
       retrievalDate,
       source: 'NCBI PubMed E-utilities (esearch / esummary / efetch)',
@@ -487,6 +574,8 @@ export async function searchPubMedEvidence(query: string): Promise<PubMedEvidenc
       aiInterpretationEn: '',
       aiInterpretationAr: '',
     };
+    writeCache(pubmedCache, cleanQuery.toLowerCase(), loadedBundle);
+    return loadedBundle;
   } catch (err) {
     return {
       searchQuery: cleanQuery,

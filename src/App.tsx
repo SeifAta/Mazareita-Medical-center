@@ -255,22 +255,31 @@ export default function App() {
         pubmed: analyzed.pubmed,
       };
       setEncounter(updatedEncounter);
+      setAnalyzing(false);
 
-      // Immediately execute the 4-pillar audit so Tab 2 is populated
-      try {
-        const auditRes = await runClinicalAuditApi({
-          encounter: updatedEncounter,
-          preferredProvider,
-          role,
-          clinicianName: updatedEncounter.intake.clinicianName,
+      // Run 4-pillar audit in the background so Tab 1 renders structured results immediately
+      setAuditing(true);
+      void runClinicalAuditApi({
+        encounter: updatedEncounter,
+        preferredProvider,
+        role,
+        clinicianName: updatedEncounter.intake.clinicianName,
+      })
+        .then((auditRes) => {
+          setEncounter((curr) =>
+            curr.encounterId === updatedEncounter.encounterId
+              ? { ...curr, audits: auditRes.audits }
+              : curr
+          );
+        })
+        .catch(() => {
+          // Audit can also be triggered explicitly inside Tab 2
+        })
+        .finally(() => {
+          setAuditing(false);
         });
-        setEncounter((curr) => ({ ...curr, audits: auditRes.audits }));
-      } catch {
-        // Audit can also be triggered explicitly inside Tab 2
-      }
     } catch (err) {
       setIntakeError(err instanceof Error ? err.message : 'Clinical analysis failed.');
-    } finally {
       setAnalyzing(false);
     }
   };
@@ -293,7 +302,7 @@ export default function App() {
 
     const timer = setTimeout(() => {
       void handleAnalyze(soapNoteComposite);
-    }, 900);
+    }, 1500);
 
     return () => clearTimeout(timer);
   }, [autoExtract, analyzing, transcribingScribe, structuringScribe, soapNoteComposite]);
@@ -395,23 +404,32 @@ export default function App() {
         pubmed: res.pubmed,
       };
       setEncounter(updatedEncounter);
+      setStructuringScribe(false);
 
-      try {
-        const auditRes = await runClinicalAuditApi({
-          encounter: updatedEncounter,
-          preferredProvider,
-          role,
-          clinicianName: updatedEncounter.intake.clinicianName,
+      setAuditing(true);
+      void runClinicalAuditApi({
+        encounter: updatedEncounter,
+        preferredProvider,
+        role,
+        clinicianName: updatedEncounter.intake.clinicianName,
+      })
+        .then((auditRes) => {
+          setEncounter((curr) =>
+            curr.encounterId === updatedEncounter.encounterId
+              ? { ...curr, audits: auditRes.audits }
+              : curr
+          );
+        })
+        .catch(() => {
+          // Audit can also be run manually in Tab 2
+        })
+        .finally(() => {
+          setAuditing(false);
         });
-        setEncounter((curr) => ({ ...curr, audits: auditRes.audits }));
-      } catch {
-        // Audit can also be run manually in Tab 2
-      }
     } catch (err) {
       setScribeError(
         err instanceof Error ? err.message : 'Failed to structure scribe transcript.'
       );
-    } finally {
       setStructuringScribe(false);
     }
   };

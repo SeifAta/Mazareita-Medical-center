@@ -93,6 +93,8 @@ export interface StructuredAiRequest<T = unknown> {
   prompt: string;
   responseSchema: Schema;
   preferredProvider?: AiProviderPreference;
+  timeoutMs?: number;
+  maxTokensOverride?: number;
   validateOutput?: (data: T) => { valid: boolean; reason?: string };
 }
 
@@ -114,7 +116,7 @@ interface CatalogCacheEntry {
   authError?: string;
 }
 
-const REQUEST_TIMEOUT_MS = 28_000;
+const REQUEST_TIMEOUT_MS = 18_000;
 const CATALOG_CACHE_TTL_MS = 10 * 60 * 1000;
 const BASE_RATE_LIMIT_COOLDOWN_MS = 30_000;
 const BASE_SERVER_ERROR_COOLDOWN_MS = 20_000;
@@ -126,6 +128,7 @@ let cachedGeminiClient: GoogleGenAI | null = null;
 let cachedTtsGeminiClient: GoogleGenAI | null = null;
 const cooldownStore = new Map<string, CooldownRecord>();
 const catalogCache = new Map<FallbackProviderId, CatalogCacheEntry>();
+const catalogRefreshInFlight = new Set<FallbackProviderId>();
 
 function getApiKeyForEnv(envKey: FallbackModelSpec['envKey']): string {
   return (process.env[envKey] || '').trim();
@@ -279,13 +282,85 @@ function classifyCaughtError(err: unknown): ProviderCallError {
 }
 
 /**
- * Verifies model availability against each provider's live /models catalog (cached 10 min).
- * Fail-open if a catalog lookup has a transient network glitch so direct inference still runs.
+ * Checks cached /models catalog synchronously (0ms) and triggers a background refresh
+ * when cold or expired so live clinical inference never blocks on catalog downloads.
  */
-async function verifyModelAvailableOnProvider(spec: FallbackModelSpec): Promise<{
+function triggerCatalogRefreshInBackground(spec: FallbackModelSpec): void {
+  const apiKey = getApiKeyForEnv(spec.envKey);
+  if (!apiKey || catalogRefreshInFlight.has(spec.provider)) return;
+
+  const cached = catalogCache.get(spec.provider);
+  if (cached && Date.now() - cached.fetchedAt < CATALOG_CACHE_TTL_MS) return;
+
+  catalogRefreshInFlight.add(spec.provider);
+  void (async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      if (spec.provider === 'google') {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000&key=${encodeURIComponent(apiKey)}`;
+        const resp = await fetch(url, { signal: controller.signal });
+        if (resp.status === 401 || resp.status === 403 || resp.status === 400) {
+          const body = await resp.text().catch(() => '');
+          const reason = `Google API key error HTTP ${resp.status}: ${body.slice(0, 140)}`;
+          catalogCache.set('google', { fetchedAt: Date.now(), models: new Set(), authError: reason });
+          recordFailureCooldown(providerCooldownKey('google'), AUTH_SUSPENDED_COOLDOWN_MS, reason);
+          return;
+        }
+        if (!resp.ok) return;
+        const json = (await resp.json()) as { models?: Array<{ name?: string }> };
+        const set = new Set<string>();
+        for (const m of json.models || []) {
+          if (m.name) {
+            set.add(m.name);
+            set.add(m.name.replace(/^models\//, ''));
+          }
+        }
+        catalogCache.set('google', { fetchedAt: Date.now(), models: set });
+        return;
+      }
+
+      const modelsUrl = `${spec.baseUrl!.replace(/\/+$/, '')}/models`;
+      const resp = await fetch(modelsUrl, {
+        headers: { Authorization: `Bearer ${apiKey}` },
+        signal: controller.signal,
+      });
+      if (resp.status === 401 || resp.status === 403) {
+        const body = await resp.text().catch(() => '');
+        const reason = `${spec.providerLabel} auth error HTTP ${resp.status}: ${body.slice(0, 140)}`;
+        catalogCache.set(spec.provider, {
+          fetchedAt: Date.now(),
+          models: new Set(),
+          authError: reason,
+        });
+        recordFailureCooldown(providerCooldownKey(spec.provider), AUTH_SUSPENDED_COOLDOWN_MS, reason);
+        return;
+      }
+      if (!resp.ok) return;
+
+      const json = (await resp.json()) as {
+        data?: Array<{ id?: string; active?: boolean }>;
+      };
+      const set = new Set<string>();
+      for (const m of json.data || []) {
+        if (m.id && m.active !== false) {
+          set.add(m.id);
+        }
+      }
+      catalogCache.set(spec.provider, { fetchedAt: Date.now(), models: set });
+    } catch {
+      // Fail-open on transient catalog probe glitch
+    } finally {
+      clearTimeout(timer);
+      catalogRefreshInFlight.delete(spec.provider);
+    }
+  })();
+}
+
+function getCachedCatalogAvailability(spec: FallbackModelSpec): {
   available: boolean;
   reason?: string;
-}> {
+} {
   const apiKey = getApiKeyForEnv(spec.envKey);
   if (!apiKey) {
     return { available: false, reason: `${spec.envKey} not configured` };
@@ -296,94 +371,25 @@ async function verifyModelAvailableOnProvider(spec: FallbackModelSpec): Promise<
     if (cached.authError) {
       return { available: false, reason: cached.authError };
     }
-    if (cached.models.size === 0) {
-      return { available: true };
-    }
-    const found = cached.models.has(spec.model);
-    return found
-      ? { available: true }
-      : { available: false, reason: `Model ${spec.model} not listed in ${spec.providerLabel} catalog` };
-  }
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 6500);
-  try {
-    if (spec.provider === 'google') {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000&key=${encodeURIComponent(apiKey)}`;
-      const resp = await fetch(url, { signal: controller.signal });
-      if (resp.status === 401 || resp.status === 403 || resp.status === 400) {
-        const body = await resp.text().catch(() => '');
-        const reason = `Google API key error HTTP ${resp.status}: ${body.slice(0, 140)}`;
-        catalogCache.set('google', { fetchedAt: Date.now(), models: new Set(), authError: reason });
-        recordFailureCooldown(providerCooldownKey('google'), AUTH_SUSPENDED_COOLDOWN_MS, reason);
-        return { available: false, reason };
-      }
-      if (!resp.ok) {
-        return { available: true };
-      }
-      const json = (await resp.json()) as { models?: Array<{ name?: string }> };
-      const set = new Set<string>();
-      for (const m of json.models || []) {
-        if (m.name) {
-          set.add(m.name);
-          set.add(m.name.replace(/^models\//, ''));
-        }
-      }
-      catalogCache.set('google', { fetchedAt: Date.now(), models: set });
-      if (set.size > 0 && !set.has(spec.model)) {
-        return {
-          available: false,
-          reason: `Model ${spec.model} not active in Google v1beta models catalog`,
-        };
-      }
-      return { available: true };
-    }
-
-    const modelsUrl = `${spec.baseUrl!.replace(/\/+$/, '')}/models`;
-    const headers: Record<string, string> =
-      spec.provider === 'openrouter'
-        ? { Authorization: `Bearer ${apiKey}` }
-        : { Authorization: `Bearer ${apiKey}` };
-
-    const resp = await fetch(modelsUrl, { headers, signal: controller.signal });
-    if (resp.status === 401 || resp.status === 403) {
-      const body = await resp.text().catch(() => '');
-      const reason = `${spec.providerLabel} auth error HTTP ${resp.status}: ${body.slice(0, 140)}`;
-      catalogCache.set(spec.provider, {
-        fetchedAt: Date.now(),
-        models: new Set(),
-        authError: reason,
-      });
-      recordFailureCooldown(providerCooldownKey(spec.provider), AUTH_SUSPENDED_COOLDOWN_MS, reason);
-      return { available: false, reason };
-    }
-    if (!resp.ok) {
-      return { available: true };
-    }
-
-    const json = (await resp.json()) as {
-      data?: Array<{ id?: string; active?: boolean }>;
-    };
-    const set = new Set<string>();
-    for (const m of json.data || []) {
-      if (m.id && m.active !== false) {
-        set.add(m.id);
-      }
-    }
-    catalogCache.set(spec.provider, { fetchedAt: Date.now(), models: set });
-
-    if (set.size > 0 && !set.has(spec.model)) {
+    if (cached.models.size > 0 && !cached.models.has(spec.model)) {
       return {
         available: false,
-        reason: `Model ${spec.model} not available in ${spec.providerLabel} catalog`,
+        reason: `Model ${spec.model} not listed in ${spec.providerLabel} catalog`,
       };
     }
     return { available: true };
-  } catch {
-    // Transient network glitch on catalog probe: fail-open so direct inference can decide
-    return { available: true };
-  } finally {
-    clearTimeout(timer);
+  }
+
+  triggerCatalogRefreshInBackground(spec);
+  return { available: true };
+}
+
+export function warmProviderCatalogs(): void {
+  const seen = new Set<FallbackProviderId>();
+  for (const spec of FALLBACK_MODEL_PRIORITY_LIST) {
+    if (seen.has(spec.provider)) continue;
+    seen.add(spec.provider);
+    triggerCatalogRefreshInBackground(spec);
   }
 }
 
@@ -602,17 +608,18 @@ async function invokeGoogleModel<T>(
 ): Promise<T> {
   const ai = getGeminiClient();
   const thinkingLevel = spec.model.includes('3.6-flash') ? ThinkingLevel.LOW : ThinkingLevel.LOW;
+  const timeoutMs = req.timeoutMs ?? REQUEST_TIMEOUT_MS;
 
   const runOnce = async (includeThinking: boolean): Promise<T> => {
     const controller = new AbortController();
     const timeoutPromise = new Promise<never>((_, reject) => {
       const timer = setTimeout(() => {
         controller.abort();
-        reject(new ProviderCallError(`Google ${spec.model} timed out after ${REQUEST_TIMEOUT_MS}ms`, {
+        reject(new ProviderCallError(`Google ${spec.model} timed out after ${timeoutMs}ms`, {
           statusCode: 408,
           isTimeout: true,
         }));
-      }, REQUEST_TIMEOUT_MS);
+      }, timeoutMs);
       controller.signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
     });
 
@@ -668,7 +675,8 @@ async function invokeOpenAiCompatibleModel<T>(
 
   const endpoint = `${spec.baseUrl!.replace(/\/+$/, '')}/chat/completions`;
   const systemMessage = `${req.systemInstruction}\n\nCRITICAL OUTPUT FORMAT: Return ONLY a single valid JSON object strictly conforming to this JSON Schema (include all required keys with accurate types, no markdown fences, no <think> blocks, no extra commentary):\n${schemaToJsonSchemaNote(req.responseSchema)}`;
-  const maxTokens = computeMaxTokens(spec, req.responseSchema);
+  const maxTokens = req.maxTokensOverride ?? computeMaxTokens(spec, req.responseSchema);
+  const timeoutMs = req.timeoutMs ?? REQUEST_TIMEOUT_MS;
   const supportsGroqLowReasoning =
     spec.provider === 'groq' && /gpt-oss|qwen/i.test(spec.model);
 
@@ -677,7 +685,7 @@ async function invokeOpenAiCompatibleModel<T>(
     useLowReasoning: boolean
   ): Promise<T> => {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
@@ -815,18 +823,23 @@ async function callSingleModelWithValidation<T>(
       const classified = classifyCaughtError(err);
       lastErr = classified;
 
-      // Immediate failover (no wasted retries) on rate limits (429), auth/suspended (401/403), or 404
-      if (classified.isRateLimit || classified.isAuthOrSuspended || classified.isModelNotFound) {
+      // Immediate failover (no wasted retries) on rate limits (429), auth/suspended (401/403), 404, or timeout
+      if (
+        classified.isRateLimit ||
+        classified.isAuthOrSuspended ||
+        classified.isModelNotFound ||
+        classified.isTimeout
+      ) {
         throw classified;
       }
 
-      // Transient 5xx / timeout / malformed JSON: 1 quick exponential backoff retry with jitter
+      // Transient 5xx / malformed JSON: 1 quick retry with jitter
       if (
         attempt < maxTransientAttempts &&
-        (classified.isServerError || classified.isTimeout || classified.isInvalidOutput)
+        (classified.isServerError || classified.isInvalidOutput)
       ) {
-        const jitterMs = Math.floor(Math.random() * 200);
-        const backoffMs = 450 * 2 ** (attempt - 1) + jitterMs;
+        const jitterMs = Math.floor(Math.random() * 120);
+        const backoffMs = 250 * 2 ** (attempt - 1) + jitterMs;
         await new Promise((r) => setTimeout(r, backoffMs));
         continue;
       }
@@ -867,8 +880,8 @@ export async function generateStructuredJson<T>(
       continue;
     }
 
-    // Verify exact model availability before enabling fallback target
-    const availability = await verifyModelAvailableOnProvider(spec);
+    // Instant cached catalog check (never blocks inference on /models network fetches)
+    const availability = getCachedCatalogAvailability(spec);
     if (!availability.available) {
       const reason = availability.reason || 'Unavailable in live catalog';
       recordFailureCooldown(modelCooldownKey(spec), MODEL_NOT_FOUND_COOLDOWN_MS, reason);
