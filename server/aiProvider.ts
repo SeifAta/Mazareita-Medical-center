@@ -217,7 +217,9 @@ class ProviderCallError extends Error {
       );
     this.isModelNotFound =
       status === 404 ||
-      /404|NOT_FOUND|model_not_found|does not exist|no such model/i.test(msg);
+      /404|NOT_FOUND|model_not_found|does not exist|no such model|decommissioned|unsupported_model/i.test(
+        msg
+      );
   }
 }
 
@@ -231,6 +233,24 @@ function parseRetryAfterHeader(headerVal: string | null): number | undefined {
   if (Number.isFinite(dateMs)) {
     const diff = dateMs - Date.now();
     if (diff > 0) return Math.min(MAX_COOLDOWN_MS, diff);
+  }
+  return undefined;
+}
+
+function parseRetryAfterFromErrorBody(body: string): number | undefined {
+  const secMatch = body.match(/try again in\s+([\d.]+)\s*s\b/i);
+  if (secMatch) {
+    const sec = Number(secMatch[1]);
+    if (Number.isFinite(sec) && sec > 0) {
+      return Math.min(MAX_COOLDOWN_MS, Math.ceil(sec * 1000));
+    }
+  }
+  const msMatch = body.match(/try again in\s+([\d.]+)\s*ms\b/i);
+  if (msMatch) {
+    const ms = Number(msMatch[1]);
+    if (Number.isFinite(ms) && ms > 0) {
+      return Math.min(MAX_COOLDOWN_MS, Math.ceil(ms));
+    }
   }
   return undefined;
 }
@@ -411,6 +431,7 @@ function normalizeSchemaForPrompt(node: unknown): unknown {
   if (node && typeof node === 'object') {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+      if (k === 'description') continue;
       if (k === 'type' && typeof v === 'string') {
         out[k] = v.toLowerCase();
       } else {
@@ -424,6 +445,24 @@ function normalizeSchemaForPrompt(node: unknown): unknown {
 
 function schemaToJsonSchemaNote(schema: Schema): string {
   return JSON.stringify(normalizeSchemaForPrompt(schema));
+}
+
+function computeMaxTokens(spec: FallbackModelSpec, schema: Schema): number {
+  const keys = Object.keys((schema?.properties as Record<string, unknown>) || {});
+  const isGroq = spec.provider === 'groq';
+  if (keys.includes('coreFields') || keys.includes('specialtyFields')) {
+    return isGroq ? 2400 : 3200;
+  }
+  if (keys.includes('arabic') && keys.includes('english')) {
+    return isGroq ? 2200 : 3072;
+  }
+  if (keys.includes('completeness') && keys.includes('consistencyAndSafety')) {
+    return isGroq ? 1800 : 2560;
+  }
+  if (keys.includes('subjective') && keys.includes('assessment')) {
+    return isGroq ? 1500 : 2048;
+  }
+  return isGroq ? 1100 : 1600;
 }
 
 function extractBalancedJson(rawText: string): string {
@@ -629,8 +668,14 @@ async function invokeOpenAiCompatibleModel<T>(
 
   const endpoint = `${spec.baseUrl!.replace(/\/+$/, '')}/chat/completions`;
   const systemMessage = `${req.systemInstruction}\n\nCRITICAL OUTPUT FORMAT: Return ONLY a single valid JSON object strictly conforming to this JSON Schema (include all required keys with accurate types, no markdown fences, no <think> blocks, no extra commentary):\n${schemaToJsonSchemaNote(req.responseSchema)}`;
+  const maxTokens = computeMaxTokens(spec, req.responseSchema);
+  const supportsGroqLowReasoning =
+    spec.provider === 'groq' && /gpt-oss|qwen/i.test(spec.model);
 
-  const executeFetch = async (useJsonResponseFormat: boolean): Promise<T> => {
+  const executeFetch = async (
+    useJsonResponseFormat: boolean,
+    useLowReasoning: boolean
+  ): Promise<T> => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     try {
@@ -646,14 +691,17 @@ async function invokeOpenAiCompatibleModel<T>(
       const body: Record<string, unknown> = {
         model: spec.model,
         temperature: 0.1,
-        max_tokens: 4096,
+        max_tokens: maxTokens,
         messages: [
           { role: 'system', content: systemMessage },
-          { role: 'user', content: req.prompt },
+          { role: 'user', content: req.prompt.trim() },
         ],
       };
       if (useJsonResponseFormat) {
         body.response_format = { type: 'json_object' };
+      }
+      if (useLowReasoning) {
+        body.reasoning_effort = 'low';
       }
 
       const resp = await fetch(endpoint, {
@@ -665,7 +713,9 @@ async function invokeOpenAiCompatibleModel<T>(
 
       if (!resp.ok) {
         const errText = await resp.text().catch(() => '');
-        const retryAfterMs = parseRetryAfterHeader(resp.headers.get('retry-after'));
+        const retryAfterMs =
+          parseRetryAfterHeader(resp.headers.get('retry-after')) ??
+          parseRetryAfterFromErrorBody(errText);
         throw new ProviderCallError(
           `${spec.providerLabel} (${spec.model}) HTTP ${resp.status}: ${errText.slice(0, 220)}`,
           { statusCode: resp.status, retryAfterMs }
@@ -673,21 +723,24 @@ async function invokeOpenAiCompatibleModel<T>(
       }
 
       const json = (await resp.json()) as {
-        choices?: Array<{ message?: { content?: string } }>;
+        choices?: Array<{ message?: { content?: string }; finish_reason?: string }>;
       };
-      const content = json.choices?.[0]?.message?.content;
+      const choice = json.choices?.[0];
+      const content = choice?.message?.content;
       if (!content || !content.trim()) {
-        throw new ProviderCallError(`${spec.providerLabel} (${spec.model}) returned empty content.`, {
-          isInvalidOutput: true,
-        });
+        throw new ProviderCallError(
+          `${spec.providerLabel} (${spec.model}) returned empty content${choice?.finish_reason ? ` (finish_reason=${choice.finish_reason})` : ''}.`,
+          { isInvalidOutput: true }
+        );
       }
 
       try {
         return parseJsonPayload<T>(content);
       } catch {
-        throw new ProviderCallError(`${spec.providerLabel} (${spec.model}) returned malformed JSON.`, {
-          isInvalidOutput: true,
-        });
+        throw new ProviderCallError(
+          `${spec.providerLabel} (${spec.model}) returned malformed JSON${choice?.finish_reason === 'length' ? ' (truncated at max_tokens)' : ''}.`,
+          { isInvalidOutput: true }
+        );
       }
     } catch (err) {
       throw classifyCaughtError(err);
@@ -696,18 +749,33 @@ async function invokeOpenAiCompatibleModel<T>(
     }
   };
 
-  try {
-    return await executeFetch(true);
-  } catch (err) {
-    const classified = classifyCaughtError(err);
-    if (
-      classified.statusCode === 400 &&
-      /response_format|json_object|structured|unsupported/i.test(classified.message)
-    ) {
-      return await executeFetch(false);
+  let useJsonMode = true;
+  let useLowReasoning = supportsGroqLowReasoning;
+  for (let cfgAttempt = 0; cfgAttempt < 3; cfgAttempt++) {
+    try {
+      return await executeFetch(useJsonMode, useLowReasoning);
+    } catch (err) {
+      const classified = classifyCaughtError(err);
+      if (
+        classified.statusCode === 400 &&
+        useLowReasoning &&
+        /reasoning_effort|reasoning/i.test(classified.message)
+      ) {
+        useLowReasoning = false;
+        continue;
+      }
+      if (
+        classified.statusCode === 400 &&
+        useJsonMode &&
+        /response_format|json_object|structured|unsupported/i.test(classified.message)
+      ) {
+        useJsonMode = false;
+        continue;
+      }
+      throw classified;
     }
-    throw classified;
   }
+  throw new ProviderCallError(`${spec.providerLabel} (${spec.model}) exhausted request parameter retries.`);
 }
 
 async function callSingleModelWithValidation<T>(
@@ -849,9 +917,6 @@ export async function generateStructuredJson<T>(
 
       attemptNotes.push(
         `#${spec.priority} ${spec.providerLabel}/${spec.model}: ${classified.message}`
-      );
-      console.warn(
-        `[LLM Fallback] #${spec.priority} ${spec.providerLabel}/${spec.model} failed -> switching to next model. Reason: ${classified.message}`
       );
     }
   }
